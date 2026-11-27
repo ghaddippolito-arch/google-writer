@@ -413,23 +413,62 @@ def render_memory_view() -> None:
                 st.markdown("<br>", unsafe_allow_html=True)
 
                 # Botones de acción
-                b1, b2, b3, b4 = st.columns([2, 2, 2, 1])
+                b1, b2, b3, b4 = st.columns([2.5, 2, 2, 1])
                 with b1:
                     if has_doc:
                         st.markdown(
                             f"""<a href="{art['google_doc_url']}" target="_blank" style="
-                                background-color: #1a73e8; color: white; padding: 8px 16px;
-                                border-radius: 6px; text-decoration: none; font-weight: bold;
-                                display: inline-block; text-align: center; width: 100%;">
-                                🔗 Abrir en Google Docs ↗
+                                background-color: #1a73e8; color: white; padding: 8px 14px;
+                                border-radius: 6px; text-decoration: none; font-weight: 600;
+                                display: block; text-align: center; margin-bottom: 6px;">
+                                📄 Abrir en Google Docs ↗
                             </a>""",
                             unsafe_allow_html=True
                         )
+                        if st.button("🔄 Re-exportar", key=f"reexp_gdoc_{art_id}", help="Vuelve a generar una copia en Google Docs", use_container_width=True):
+                            with st.spinner("Creando nuevo documento en Google Docs..."):
+                                try:
+                                    from google_docs_exporter import create_google_doc
+                                    doc_export = create_google_doc(
+                                        title=art.get("title", "Artículo SEO"),
+                                        markdown_content=art.get("markdown_text", "")
+                                    )
+                                    update_article_google_doc(
+                                        art_id,
+                                        doc_export["document_url"],
+                                        doc_export["document_id"]
+                                    )
+                                    if st.session_state.get("current_article_id") == art_id:
+                                        st.session_state.google_doc_url = doc_export["document_url"]
+                                        st.session_state.google_doc_id = doc_export["document_id"]
+                                    st.success("¡Documento re-exportado exitosamente a Google Docs!")
+                                    st.rerun()
+                                except Exception as err:
+                                    st.error(f"Error al exportar: {err}")
                     else:
-                        st.caption("No exportado a Google Docs aún.")
+                        if st.button("🚀 Exportar a Google Docs", key=f"exp_gdoc_{art_id}", type="primary", use_container_width=True):
+                            with st.spinner("Creando documento en Google Docs..."):
+                                try:
+                                    from google_docs_exporter import create_google_doc
+                                    doc_export = create_google_doc(
+                                        title=art.get("title", "Artículo SEO"),
+                                        markdown_content=art.get("markdown_text", "")
+                                    )
+                                    update_article_google_doc(
+                                        art_id,
+                                        doc_export["document_url"],
+                                        doc_export["document_id"]
+                                    )
+                                    if st.session_state.get("current_article_id") == art_id:
+                                        st.session_state.google_doc_url = doc_export["document_url"]
+                                        st.session_state.google_doc_id = doc_export["document_id"]
+                                    st.success("¡Documento creado en Google Docs con éxito!")
+                                    st.rerun()
+                                except Exception as err:
+                                    st.error(f"Error al exportar: {err}")
 
                 with b2:
-                    if st.button("👁️ Cargar en el Redactor", key=f"load_art_{art_id}", type="primary", use_container_width=True):
+                    if st.button("👁️ Cargar en el Redactor", key=f"load_art_{art_id}", type="primary" if has_doc else "secondary", use_container_width=True):
                         st.session_state.article_data = {
                             "title": art.get("title"),
                             "text": art.get("markdown_text"),
@@ -468,6 +507,19 @@ def render_memory_view() -> None:
                         delete_article_from_memory(art_id)
                         st.success("Artículo eliminado.")
                         st.rerun()
+
+                # Pack de imágenes asociadas si existen
+                pack = load_article_images_pack(art_id)
+                if pack:
+                    with st.expander(f"🖼️ Pack de imágenes ({len(pack)})"):
+                        img_cols = st.columns(min(len(pack), 3))
+                        for idx, img in enumerate(pack):
+                            with img_cols[idx % 3]:
+                                st.caption(f"{img.get('badge', '📸')} {img.get('role', 'Imagen')}")
+                                if img.get("bytes"):
+                                    st.image(img["bytes"], caption=img.get("title", ""), use_container_width=True)
+                                elif img.get("url"):
+                                    st.image(img["url"], caption=img.get("title", ""), use_container_width=True)
 
                 # Lectura rápida del contenido
                 with st.expander("📖 Vista previa rápida del texto"):
