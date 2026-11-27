@@ -21,10 +21,10 @@ if "%TOKEN%"=="" (
 
 echo.
 echo Subiendo código a GitHub...
-"%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" remote remove origin 2>nul
-"%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" remote add origin https://github.com/ghaddippolito-arch/google-writer.git
-"%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" branch -M main
-"%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" push -u https://%TOKEN%@github.com/ghaddippolito-arch/google-writer.git main
+git -c credential.helper= push -u https://ghaddippolito-arch:%TOKEN%@github.com/ghaddippolito-arch/google-writer.git main 2>nul
+if %ERRORLEVEL% neq 0 (
+    "%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" push -u https://ghaddippolito-arch:%TOKEN%@github.com/ghaddippolito-arch/google-writer.git main
+)
 
 echo.
 if %ERRORLEVEL% equ 0 (
