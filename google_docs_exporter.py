@@ -30,63 +30,193 @@ AUTH_PORT = 8088
 _bg_flow = None
 _bg_thread = None
 _bg_auth_status = {"status": "idle", "message": ""}
+_last_auth_error: Optional[str] = None
+
+
+def get_last_auth_error() -> Optional[str]:
+    """Retorna el último error de autenticación/refresco de token si ocurrió alguno."""
+    return _last_auth_error
+
+
+def get_oauth_client_config(credentials_file: str = DEFAULT_CREDENTIALS_FILE) -> Optional[Dict[str, Any]]:
+    """
+    Obtiene la configuración del cliente OAuth 2.0 desde credentials.json local
+    o construyéndola a partir de client_id y client_secret en st.secrets['google_oauth'].
+    Permite reconectar Google Docs en Streamlit Cloud sin subir archivos manualmente.
+    """
+    if os.path.exists(credentials_file):
+        try:
+            with open(credentials_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if "installed" in data or "web" in data:
+                return data
+        except Exception:
+            pass
+
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets") and "google_oauth" in st.secrets:
+            oauth_val = st.secrets["google_oauth"]
+            if isinstance(oauth_val, str):
+                oauth_val = json.loads(oauth_val)
+            client_id = oauth_val.get("client_id")
+            client_secret = oauth_val.get("client_secret")
+            if client_id and client_secret:
+                return {
+                    "installed": {
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                        "token_uri": oauth_val.get("token_uri", "https://oauth2.googleapis.com/token"),
+                        "redirect_uris": ["http://localhost"]
+                    }
+                }
+    except Exception:
+        pass
+
+    return None
+
+
+def has_oauth_client_config(credentials_file: str = DEFAULT_CREDENTIALS_FILE) -> bool:
+    """Indica si existe configuración OAuth disponible (archivo local o st.secrets)."""
+    return get_oauth_client_config(credentials_file) is not None
+
+
+def format_token_as_secrets_toml() -> Optional[str]:
+    """
+    Si existe un token.json válido recién autorizado, devuelve el bloque [google_oauth]
+    en formato TOML listo para pegar en Streamlit Cloud Secrets.
+    """
+    if not os.path.exists(TOKEN_FILE):
+        return None
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            t = json.load(f)
+        if not t.get("refresh_token") or not t.get("client_id"):
+            return None
+        scopes_json = json.dumps(t.get("scopes", GOOGLE_SCOPES))
+        return (
+            "[google_oauth]\n"
+            f'token = "{t.get("token", "")}"\n'
+            f'refresh_token = "{t.get("refresh_token", "")}"\n'
+            f'token_uri = "{t.get("token_uri", "https://oauth2.googleapis.com/token")}"\n'
+            f'client_id = "{t.get("client_id", "")}"\n'
+            f'client_secret = "{t.get("client_secret", "")}"\n'
+            f"scopes = {scopes_json}\n"
+            f'universe_domain = "{t.get("universe_domain", "googleapis.com")}"'
+        )
+    except Exception:
+        return None
+
+
+def clear_stored_credentials() -> None:
+    """Elimina credenciales en sesión y token.json local para permitir reconexión limpia."""
+    global _last_auth_error
+    _last_auth_error = None
+    try:
+        import streamlit as st
+        st.session_state.pop("_active_google_creds", None)
+    except Exception:
+        pass
+    if os.path.exists(TOKEN_FILE):
+        os.remove(TOKEN_FILE)
 
 
 def get_stored_credentials() -> Optional[Credentials]:
     """
-    Intenta cargar credenciales guardadas en st.secrets (Streamlit Cloud) o token.json (local).
+    Intenta cargar credenciales guardadas en sesión activa, token.json o st.secrets (Streamlit Cloud).
     Refresca el token automáticamente si ha expirado.
     """
-    # 1. Intentar desde st.secrets (para Streamlit Community Cloud)
+    global _last_auth_error
+    st_mod = None
     try:
         import streamlit as st
-        if hasattr(st, "secrets"):
-            # Caso A: Bloque [google_oauth] en secrets
-            if "google_oauth" in st.secrets:
-                oauth_val = st.secrets["google_oauth"]
+        st_mod = st
+        cached = st.session_state.get("_active_google_creds")
+        if cached is not None:
+            if cached.valid:
+                return cached
+            if cached.expired and cached.refresh_token:
+                try:
+                    cached.refresh(Request())
+                    if cached.valid:
+                        return cached
+                except Exception as e:
+                    _last_auth_error = str(e)
+                    st.session_state.pop("_active_google_creds", None)
+    except Exception:
+        pass
+
+    # 1. Intentar archivo token.json (prioridad para logins recientes en UI o auth_google.bat)
+    if os.path.exists(TOKEN_FILE):
+        try:
+            creds = Credentials.from_authorized_user_file(TOKEN_FILE, GOOGLE_SCOPES)
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+                with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+                    f.write(creds.to_json())
+            if creds and creds.valid:
+                _last_auth_error = None
+                if st_mod is not None:
+                    try:
+                        st_mod.session_state["_active_google_creds"] = creds
+                    except Exception:
+                        pass
+                return creds
+        except Exception as e:
+            _last_auth_error = str(e)
+
+    # 2. Intentar desde st.secrets (para Streamlit Community Cloud)
+    if st_mod is not None and hasattr(st_mod, "secrets"):
+        try:
+            if "google_oauth" in st_mod.secrets:
+                oauth_val = st_mod.secrets["google_oauth"]
                 if isinstance(oauth_val, str):
                     oauth_val = json.loads(oauth_val)
                 creds = Credentials.from_authorized_user_info(dict(oauth_val), GOOGLE_SCOPES)
                 if creds and creds.expired and creds.refresh_token:
                     creds.refresh(Request())
                 if creds and creds.valid:
+                    _last_auth_error = None
+                    try:
+                        st_mod.session_state["_active_google_creds"] = creds
+                    except Exception:
+                        pass
                     return creds
-            # Caso B: Bloque [gcp_service_account] en secrets
-            if "gcp_service_account" in st.secrets:
-                sa_val = st.secrets["gcp_service_account"]
+        except Exception as e:
+            err_txt = str(e)
+            if "No secrets found" not in err_txt:
+                _last_auth_error = err_txt
+                print(f"[AUTH] Error al verificar google_oauth en st.secrets: {e}", flush=True)
+
+        try:
+            if "gcp_service_account" in st_mod.secrets:
+                sa_val = st_mod.secrets["gcp_service_account"]
                 if isinstance(sa_val, str):
                     sa_val = json.loads(sa_val)
                 creds = service_account.Credentials.from_service_account_info(dict(sa_val), scopes=GOOGLE_SCOPES)
                 if creds and creds.valid:
+                    _last_auth_error = None
                     return creds
-    except Exception as e:
-        print(f"[AUTH] Error al verificar credenciales en st.secrets: {e}", flush=True)
+        except Exception as e:
+            err_txt = str(e)
+            if "No secrets found" not in err_txt:
+                print(f"[AUTH] Error al verificar gcp_service_account en st.secrets: {e}", flush=True)
 
-    # 2. Intentar archivo local token.json
-    if os.path.exists(TOKEN_FILE):
-        try:
-            creds = Credentials.from_authorized_user_file(TOKEN_FILE, GOOGLE_SCOPES)
-            if creds and creds.valid:
-                return creds
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-                with open(TOKEN_FILE, "w", encoding="utf-8") as f:
-                    f.write(creds.to_json())
-                return creds
-        except Exception:
-            return None
     return None
 
 
 def get_oauth_authorization_url(credentials_file: str = DEFAULT_CREDENTIALS_FILE, port: int = AUTH_PORT) -> Tuple[str, InstalledAppFlow]:
     """
     Genera la URL de autorización OAuth de Google sin bloquear el hilo de ejecución.
+    Funciona tanto con credentials.json como con st.secrets['google_oauth'].
     """
-    if not os.path.exists(credentials_file):
-        raise FileNotFoundError(f"No se encontró el archivo '{credentials_file}'.")
+    client_config = get_oauth_client_config(credentials_file)
+    if not client_config:
+        raise FileNotFoundError(f"No se encontró configuración OAuth ('{credentials_file}' ni Secrets).")
 
-    flow = InstalledAppFlow.from_client_secrets_file(
-        credentials_file,
+    flow = InstalledAppFlow.from_client_config(
+        client_config,
         GOOGLE_SCOPES,
         redirect_uri=f"http://localhost:{port}/"
     )
@@ -108,16 +238,23 @@ def complete_oauth_with_url(
     e intercambia el código por las credenciales OAuth guardando token.json.
     Si se proporciona flow_instance, reutiliza su code_verifier para evitar invalid_grant (PKCE).
     """
+    global _last_auth_error
     from urllib.parse import urlparse, parse_qs
     clean_str = redirect_url.strip()
     if not clean_str.startswith("http://") and not clean_str.startswith("https://"):
         clean_str = f"http://{clean_str}"
 
-    flow = flow_instance or InstalledAppFlow.from_client_secrets_file(
-        credentials_file,
-        GOOGLE_SCOPES,
-        redirect_uri=f"http://localhost:{port}/"
-    )
+    if flow_instance is not None:
+        flow = flow_instance
+    else:
+        client_config = get_oauth_client_config(credentials_file)
+        if not client_config:
+            raise FileNotFoundError(f"No se encontró configuración OAuth ('{credentials_file}' ni Secrets).")
+        flow = InstalledAppFlow.from_client_config(
+            client_config,
+            GOOGLE_SCOPES,
+            redirect_uri=f"http://localhost:{port}/"
+        )
 
     try:
         flow.fetch_token(authorization_response=clean_str)
@@ -132,8 +269,14 @@ def complete_oauth_with_url(
         flow.fetch_token(code=auth_code)
 
     creds = flow.credentials
+    _last_auth_error = None
     with open(TOKEN_FILE, "w", encoding="utf-8") as f:
         f.write(creds.to_json())
+    try:
+        import streamlit as st
+        st.session_state["_active_google_creds"] = creds
+    except Exception:
+        pass
     return True
 
 
@@ -190,16 +333,16 @@ def authenticate_service_account(service_account_file: str = DEFAULT_SERVICE_ACC
 
 def get_active_credentials(custom_creds_path: Optional[str] = None) -> Credentials:
     """
-    Obtiene las credenciales activas disponibles (token.json > custom path > credentials.json > service_account.json).
+    Obtiene las credenciales activas disponibles (sesión/token.json > st.secrets > custom path > service_account.json).
     """
-    # 1. Verificar si ya hay un token.json activo
+    # 1. Verificar si ya hay credenciales válidas (token.json o st.secrets)
     stored = get_stored_credentials()
     if stored and stored.valid:
         return stored
 
     target_path = custom_creds_path if custom_creds_path and os.path.exists(custom_creds_path) else None
 
-    # 2. Intentar archivo especificado o credentials.json
+    # 2. Intentar archivo especificado o credentials.json si es Service Account
     client_secrets = target_path or (DEFAULT_CREDENTIALS_FILE if os.path.exists(DEFAULT_CREDENTIALS_FILE) else None)
     if client_secrets:
         try:
@@ -207,11 +350,6 @@ def get_active_credentials(custom_creds_path: Optional[str] = None) -> Credentia
                 data = json.load(f)
             if data.get("type") == "service_account":
                 return authenticate_service_account(client_secrets)
-            else:
-                raise RuntimeError(
-                    "Tu cuenta de Google Docs aún no ha sido autorizada. "
-                    "Por favor pulsa 'Abrir Asistente de Login' en la barra lateral o ejecuta 'auth_google.bat' para conectar tu cuenta una sola vez."
-                )
         except Exception as e:
             raise RuntimeError(f"Error al procesar el archivo de credenciales '{client_secrets}': {e}")
 
@@ -219,9 +357,21 @@ def get_active_credentials(custom_creds_path: Optional[str] = None) -> Credentia
     if os.path.exists(DEFAULT_SERVICE_ACCOUNT_FILE):
         return authenticate_service_account(DEFAULT_SERVICE_ACCOUNT_FILE)
 
+    # 4. Si existe configuración OAuth (local o en Streamlit Secrets) pero el token expiró o falta autorizar
+    if has_oauth_client_config(client_secrets or DEFAULT_CREDENTIALS_FILE):
+        if _last_auth_error and "invalid_grant" in _last_auth_error:
+            raise RuntimeError(
+                "Tu token de Google Docs expiró o fue revocado (Google caduca los tokens a los 7 días si la app en Google Cloud sigue en modo 'Testing'). "
+                "Abre la barra lateral izquierda ('📄 Conexión Google Docs') y reconecta tu cuenta en 2 clics con el botón '🌐 1. Abrir Login de Google'."
+            )
+        raise RuntimeError(
+            "Tu cuenta de Google Docs aún no ha sido autorizada o la sesión caducó. "
+            "Abre la barra lateral izquierda ('📄 Conexión Google Docs') y pulsa '🌐 1. Abrir Login de Google' para autorizar tu cuenta."
+        )
+
     raise FileNotFoundError(
         "No se encontraron credenciales de Google configuradas. "
-        "Sube tu archivo 'credentials.json' (OAuth 2.0 Desktop) o 'service_account.json' en la barra lateral."
+        "Sube tu archivo 'credentials.json' (OAuth 2.0 Desktop) o 'token.json' en la barra lateral."
     )
 
 

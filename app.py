@@ -27,6 +27,10 @@ from google_docs_exporter import (
     get_oauth_authorization_url,
     complete_oauth_with_url,
     launch_external_auth_window,
+    has_oauth_client_config,
+    get_last_auth_error,
+    format_token_as_secrets_toml,
+    clear_stored_credentials,
     TOKEN_FILE,
     DEFAULT_CREDENTIALS_FILE,
     DEFAULT_SERVICE_ACCOUNT_FILE
@@ -176,21 +180,32 @@ with st.sidebar:
     # Comprobar estado de credenciales
     stored_creds = get_stored_credentials()
     has_token = stored_creds is not None and stored_creds.valid
-    has_credentials_file = os.path.exists(DEFAULT_CREDENTIALS_FILE)
+    has_oauth_config = has_oauth_client_config(DEFAULT_CREDENTIALS_FILE)
     has_service_account = os.path.exists(DEFAULT_SERVICE_ACCOUNT_FILE)
+    last_auth_err = get_last_auth_error()
 
     if has_token:
-        st.success("🟢 Conectado con tu cuenta de Google Docs (`token.json` activo)")
+        st.success("🟢 Conectado con tu cuenta de Google Docs")
+        secrets_toml_snippet = format_token_as_secrets_toml()
+        if secrets_toml_snippet:
+            with st.expander("📋 Copiar token para Streamlit Secrets"):
+                st.caption("Pega este bloque en Settings → Secrets en Streamlit Cloud para mantener la sesión tras reinicios:")
+                st.code(secrets_toml_snippet, language="toml")
         if st.button("🔌 Desconectar / Cambiar cuenta"):
             try:
-                if os.path.exists(TOKEN_FILE):
-                    os.remove(TOKEN_FILE)
+                clear_stored_credentials()
                 st.session_state.google_doc_url = None
                 st.rerun()
             except Exception as e:
                 st.error(f"Error al eliminar token: {e}")
-    elif has_credentials_file:
-        st.info("🟡 Archivo `credentials.json` detectado.")
+    elif has_oauth_config:
+        if last_auth_err and "invalid_grant" in last_auth_err:
+            st.warning(
+                "🟠 La sesión de Google expiró (modo *Testing* de 7 días en Google Cloud). "
+                "Reconéctala en 2 clics abajo."
+            )
+        else:
+            st.info("🟡 Configuración OAuth lista. Autoriza tu cuenta de Google:")
         
         # Mantener el mismo flow en session_state para que el code_verifier de PKCE coincida
         if "oauth_flow" not in st.session_state or st.session_state.get("oauth_flow") is None:
@@ -204,25 +219,26 @@ with st.sidebar:
             auth_url = st.session_state.get("auth_url")
             flow = st.session_state.get("oauth_flow")
 
-        st.markdown("**Elige cómo autorizar tu cuenta:**")
+        st.markdown("**Autoriza tu cuenta:**")
         
-        # Opción 1 (Recomendada y 100% automática): Archivo bat de Windows
-        if st.button("🖥️ Abrir Asistente de Login (Ventana)", use_container_width=True, help="Abre una ventana de consola que abre tu navegador y guarda el token automáticamente."):
-            launch_external_auth_window()
-            st.toast("Se ha abierto una ventana de autorización. Búscala en tu barra de tareas.", icon="🔑")
+        # Opción local Windows: Archivo bat de Windows
+        if os.name == "nt":
+            if st.button("🖥️ Abrir Asistente de Login (Ventana)", use_container_width=True, help="Abre una ventana de consola que abre tu navegador y guarda el token automáticamente."):
+                launch_external_auth_window()
+                st.toast("Se ha abierto una ventana de autorización. Búscala en tu barra de tareas.", icon="🔑")
         
-        # Opción 2: Enlace directo en el navegador
+        # Opción Web / Cloud: Enlace directo en el navegador
         if auth_url:
             st.link_button("🌐 1. Abrir Login de Google en el navegador ↗", auth_url, use_container_width=True)
 
         st.markdown("---")
-        st.markdown("📋 **2. Si Google te llevó a 'No se puede acceder a localhost:8088':**")
+        st.markdown("📋 **2. Cuando Google redirija a `localhost:8088`:**")
         pasted_oauth_url = st.text_input(
-            "Copia la URL de esa pestaña y pégala aquí:",
+            "Copia la URL completa de esa pestaña y pégala aquí:",
             placeholder="http://localhost:8088/?state=...&code=...",
-            help="Copia todo el texto de la barra de direcciones de esa pestaña de Chrome y pégalo aquí."
+            help="Aunque el navegador diga 'No se puede acceder a este sitio', copia toda la dirección http://localhost:8088/... de la barra superior y pégala aquí."
         )
-        if st.button("💾 Conectar con esta URL", use_container_width=True):
+        if st.button("💾 Conectar con esta URL", type="primary", use_container_width=True):
             if pasted_oauth_url and ("code=" in pasted_oauth_url or pasted_oauth_url.strip().startswith("4/")):
                 try:
                     active_flow = st.session_state.get("oauth_flow")
@@ -240,30 +256,33 @@ with st.sidebar:
             st.error(f"❌ {st.session_state['oauth_error']}")
 
         if st.button("🔄 Actualizar estado", use_container_width=True):
+            st.session_state["oauth_flow"] = None
             st.rerun()
     elif has_service_account:
         st.info("🔵 Cuenta de servicio (`service_account.json`) activa.")
     else:
         st.warning("⚠️ Sin credenciales de Google Docs.")
 
-    # Subir archivo credentials.json si no existe
+    # Subir archivo credentials.json, token.json o service_account.json
     uploaded_file = st.file_uploader(
-        "Subir `credentials.json` (OAuth) o `service_account.json`:",
+        "Subir `credentials.json`, `token.json` o `service_account.json`:",
         type=["json"],
         key="credentials_file_uploader",
-        help="Archivo descargado de Google Cloud Console con las APIs de Google Docs y Drive habilitadas."
+        help="Puedes subir tu credentials.json de Google Cloud o un token.json activo."
     )
     if uploaded_file is not None:
         file_signature = f"{uploaded_file.name}_{uploaded_file.size}"
         if st.session_state.get("saved_credentials_signature") != file_signature:
             content = uploaded_file.getvalue()
             file_path = DEFAULT_CREDENTIALS_FILE
-            # Verificar si es service_account
             if b'"service_account"' in content:
                 file_path = DEFAULT_SERVICE_ACCOUNT_FILE
+            elif b'"refresh_token"' in content and b'"client_id"' in content:
+                file_path = TOKEN_FILE
             with open(file_path, "wb") as f:
                 f.write(content)
             st.session_state["saved_credentials_signature"] = file_signature
+            st.session_state.pop("_active_google_creds", None)
             st.success(f"✅ Archivo guardado exitosamente como `{file_path}`")
             st.rerun()
 
@@ -525,7 +544,10 @@ if st.session_state.article_data:
         st.info("💡 Tu artículo está listo a continuación. Para enviarlo a Google Docs:")
         col_exp1, col_exp2 = st.columns([2, 1])
         with col_exp1:
-            st.caption("Asegúrate de tener cargado `credentials.json` en la barra lateral.")
+            if has_token:
+                st.caption("🟢 Cuenta de Google Docs conectada y lista para exportar.")
+            else:
+                st.caption("🔑 Si tu sesión expiró, abre la barra lateral (`>>`) y reconéctala en 2 clics.")
         with col_exp2:
             if st.button("📤 Exportar este artículo a Google Docs", use_container_width=True):
                 with st.spinner("Creando documento en Google Docs..."):
