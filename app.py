@@ -8,6 +8,7 @@ import os
 import re
 import json
 import inspect
+import importlib
 from datetime import datetime
 import streamlit as st
 import streamlit.components.v1 as components
@@ -15,6 +16,19 @@ from dotenv import load_dotenv
 
 # Cargar variables de entorno locales si existen
 load_dotenv()
+
+# Forzar recarga limpia de módulos locales en hot-reloads de Streamlit Cloud
+import config as _cfg_mod
+import html_exporter as _html_mod
+import gemini_agent as _ga_mod
+import google_docs_exporter as _gdoc_mod
+import memory_manager as _mem_mod
+
+for _local_mod in (_cfg_mod, _html_mod, _ga_mod, _gdoc_mod, _mem_mod):
+    try:
+        importlib.reload(_local_mod)
+    except Exception:
+        pass
 
 from config import (
     CATEGORIES_AND_SUBCATEGORIES,
