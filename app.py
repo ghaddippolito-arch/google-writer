@@ -25,6 +25,8 @@ from config import (
 )
 from gemini_agent import (
     generate_seo_article,
+    generate_standalone_seo_metadata,
+    is_complete_seo_title,
     estimate_serp_pixels,
     MAX_META_TITLE_CHARS,
     MAX_META_TITLE_PX,
@@ -54,6 +56,7 @@ from memory_manager import (
     get_all_memory_articles,
     get_article_by_id,
     update_article_google_doc,
+    update_article_seo_metadata,
     delete_article_from_memory,
     load_article_images_pack,
     export_memory_backup,
@@ -607,26 +610,94 @@ if st.session_state.article_data:
     # ==========================================
     # CAMPOS AUTOCOMPLETADOS: METATITLE & METADESCRIPTION (SEO / GEO)
     # ==========================================
-    default_mt = data.get("meta_title") or _fallback_clamp_meta_title("", data.get("title", ""))
-    default_md = data.get("meta_description") or _fallback_clamp_meta_desc("", data.get("text", ""), language)
-    if "seo_meta_title_input" not in st.session_state or not st.session_state.get("seo_meta_title_input"):
-        st.session_state["seo_meta_title_input"] = default_mt
-    if "seo_meta_desc_input" not in st.session_state or not st.session_state.get("seo_meta_desc_input"):
-        st.session_state["seo_meta_desc_input"] = default_md
+    existing_mt = data.get("meta_title", "")
+    existing_md = data.get("meta_description", "")
+    needs_meta_upgrade = (
+        not existing_mt
+        or not is_complete_seo_title(existing_mt)
+        or not existing_md
+        or existing_md.lower().startswith("el año ")
+    )
 
-    st.markdown("### 🏷️ Metadatos SEO & GEO (Autocompletados)")
+    if needs_meta_upgrade:
+        art_key_id = st.session_state.get("current_article_id") or data.get("title", "curr")
+        upgraded_flag = f"_meta_upgraded_{art_key_id}"
+        if api_key_input and not st.session_state.get(upgraded_flag):
+            st.session_state[upgraded_flag] = True
+            new_mt, new_md = generate_standalone_seo_metadata(
+                api_key=api_key_input,
+                article_title=data.get("title", ""),
+                article_text=data.get("text", ""),
+                thematic=thematic or data.get("title", ""),
+                country=country,
+                language=language,
+                model_name=gemini_model,
+            )
+            data["meta_title"] = new_mt
+            data["meta_description"] = new_md
+            st.session_state["seo_meta_title_input"] = new_mt
+            st.session_state["seo_meta_desc_input"] = new_md
+            if st.session_state.get("current_article_id"):
+                update_article_seo_metadata(st.session_state.current_article_id, new_mt, new_md)
+        elif not existing_mt or not is_complete_seo_title(existing_mt):
+            repaired_mt = _fallback_clamp_meta_title("", data.get("title", ""), thematic=thematic)
+            repaired_md = existing_md or _fallback_clamp_meta_desc("", data.get("text", ""), language)
+            data["meta_title"] = repaired_mt
+            data["meta_description"] = repaired_md
+            st.session_state["seo_meta_title_input"] = repaired_mt
+            st.session_state["seo_meta_desc_input"] = repaired_md
+
+    if "seo_meta_title_input" not in st.session_state or not st.session_state.get("seo_meta_title_input"):
+        st.session_state["seo_meta_title_input"] = data.get("meta_title") or _fallback_clamp_meta_title(
+            "", data.get("title", ""), thematic=thematic
+        )
+    if "seo_meta_desc_input" not in st.session_state or not st.session_state.get("seo_meta_desc_input"):
+        st.session_state["seo_meta_desc_input"] = data.get("meta_description") or _fallback_clamp_meta_desc(
+            "", data.get("text", ""), language
+        )
+
+    mh_col1, mh_col2 = st.columns([3, 1])
+    with mh_col1:
+        st.markdown("### 🏷️ Metadatos SEO & GEO (Autocompletados)")
+    with mh_col2:
+        if st.button("✨ Regenerar Metadatos con IA", use_container_width=True, help="Genera una nueva propuesta perfecta de Metatitle y Metadescription sin tocar el artículo."):
+            if not api_key_input:
+                st.warning("Ingresa tu Gemini API Key en la barra lateral para regenerar con IA.")
+            else:
+                with st.spinner("Optimizando Metatitle y Metadescription..."):
+                    regen_mt, regen_md = generate_standalone_seo_metadata(
+                        api_key=api_key_input,
+                        article_title=data.get("title", ""),
+                        article_text=data.get("text", ""),
+                        thematic=thematic or data.get("title", ""),
+                        country=country,
+                        language=language,
+                        model_name=gemini_model,
+                    )
+                    data["meta_title"] = regen_mt
+                    data["meta_description"] = regen_md
+                    st.session_state["seo_meta_title_input"] = regen_mt
+                    st.session_state["seo_meta_desc_input"] = regen_md
+                    if st.session_state.get("current_article_id"):
+                        update_article_seo_metadata(st.session_state.current_article_id, regen_mt, regen_md)
+                    st.rerun()
+
     meta_col1, meta_col2 = st.columns(2)
 
     with meta_col1:
         current_meta_title = st.text_input(
             "Metatitle:",
             key="seo_meta_title_input",
-            help="Optimizado para SEO/GEO: palabra clave al inicio, máx. 60 caracteres o 580 píxeles en Google SERP."
+            help="Optimizado para SEO/GEO: titular completo de alto CTR, palabra clave al inicio, máx. 60 caracteres o 580 píxeles en Google SERP."
         )
         data["meta_title"] = current_meta_title
         mt_chars = len(current_meta_title)
         mt_px = estimate_serp_pixels(current_meta_title, font_size_px=20)
-        if 38 <= mt_chars <= MAX_META_TITLE_CHARS and mt_px <= MAX_META_TITLE_PX:
+        mt_complete = is_complete_seo_title(current_meta_title)
+        if not mt_complete and mt_chars > 0:
+            mt_badge = "⚠️ Frase inconclusa al final"
+            mt_color = "#ef4444"
+        elif 38 <= mt_chars <= MAX_META_TITLE_CHARS and mt_px <= MAX_META_TITLE_PX:
             mt_badge = "✅ Óptimo SEO/GEO"
             mt_color = "#22c55e"
         elif mt_chars > MAX_META_TITLE_CHARS or mt_px > MAX_META_TITLE_PX:

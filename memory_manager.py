@@ -188,6 +188,36 @@ def update_article_google_doc(
     return False
 
 
+def update_article_seo_metadata(
+    article_id: str,
+    meta_title: str,
+    meta_description: str,
+) -> bool:
+    """
+    Actualiza el Metatitle y la Metadescription de un artículo existente en memoria.
+    """
+    _ensure_storage_ready()
+    articles = get_all_memory_articles()
+    found = False
+
+    for item in articles:
+        if item.get("id") == article_id:
+            item["meta_title"] = meta_title
+            item["meta_description"] = meta_description
+            found = True
+            break
+
+    if found:
+        try:
+            with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+                json.dump(articles, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception as e:
+            print(f"[MEMORY] Error actualizando metadatos SEO: {e}", flush=True)
+
+    return False
+
+
 def get_article_by_id(article_id: str) -> Optional[Dict[str, Any]]:
     """Obtiene un artículo específico por su ID."""
     articles = get_all_memory_articles()
@@ -477,11 +507,37 @@ def render_memory_view() -> None:
 
                 with b2:
                     if st.button("👁️ Cargar en el Redactor", key=f"load_art_{art_id}", type="primary" if has_doc else "secondary", use_container_width=True):
-                        from gemini_agent import _fallback_clamp_meta_title, _fallback_clamp_meta_desc
-                        loaded_mt = art.get("meta_title") or _fallback_clamp_meta_title("", art.get("title", ""))
-                        loaded_md = art.get("meta_description") or _fallback_clamp_meta_desc(
-                            "", art.get("markdown_text", ""), art.get("language", "Español")
+                        from gemini_agent import (
+                            _fallback_clamp_meta_title,
+                            _fallback_clamp_meta_desc,
+                            is_complete_seo_title,
+                            generate_standalone_seo_metadata,
                         )
+                        saved_mt = art.get("meta_title", "")
+                        saved_md = art.get("meta_description", "")
+                        active_key = os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
+
+                        if (not saved_mt or not is_complete_seo_title(saved_mt) or not saved_md) and active_key:
+                            loaded_mt, loaded_md = generate_standalone_seo_metadata(
+                                api_key=active_key,
+                                article_title=art.get("title", ""),
+                                article_text=art.get("markdown_text", ""),
+                                thematic=art.get("thematic", ""),
+                                country=art.get("country", "Argentina"),
+                                language=art.get("language", "Español"),
+                                model_name=art.get("model_used") or "gemini-3.1-flash-lite",
+                            )
+                            update_article_seo_metadata(art_id, loaded_mt, loaded_md)
+                        else:
+                            loaded_mt = (
+                                saved_mt
+                                if (saved_mt and is_complete_seo_title(saved_mt))
+                                else _fallback_clamp_meta_title("", art.get("title", ""), thematic=art.get("thematic", ""))
+                            )
+                            loaded_md = saved_md or _fallback_clamp_meta_desc(
+                                "", art.get("markdown_text", ""), art.get("language", "Español")
+                            )
+
                         st.session_state.article_data = {
                             "title": art.get("title"),
                             "meta_title": loaded_mt,

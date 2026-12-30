@@ -7,6 +7,7 @@ citas E-E-A-T naturales integradas para SEO/GEO y limpieza estructural del Markd
 
 import os
 import re
+import json
 import calendar
 from datetime import datetime, date, timedelta
 from typing import Dict, Any, List, Optional, Tuple
@@ -40,6 +41,48 @@ MAX_META_TITLE_PX = 580
 MAX_META_DESC_CHARS = 155
 MIN_META_DESC_CHARS = 120
 MAX_META_DESC_PX = 920
+
+# Palabras inconclusas con las que JAMÁS puede terminar un Metatitle o frase truncada
+DANGLING_END_WORDS = {
+    "a", "al", "ante", "bajo", "cabe", "como", "cómo", "con", "contra", "cual", "cuál",
+    "cuando", "cuándo", "de", "del", "desde", "donde", "dónde", "durante", "e", "el",
+    "en", "entre", "es", "esta", "está", "este", "estos", "estas", "guía", "guia",
+    "completa", "completo", "hacia", "hasta", "la", "las", "lo", "los", "más", "mas",
+    "mediante", "mi", "mis", "muy", "ni", "no", "o", "para", "pero", "por", "qué",
+    "que", "quien", "quién", "se", "según", "segun", "sin", "so", "sobre", "su", "sus",
+    "tan", "todo", "todos", "toda", "todas", "tras", "tu", "tus", "u", "un", "una",
+    "unas", "unos", "versus", "vs", "y",
+    "the", "of", "for", "to", "in", "on", "with", "and", "or", "by", "from", "at", "an",
+    "your", "our", "how", "what", "best", "complete", "guide", "em", "com", "dos", "das",
+    "do", "da", "os", "as", "um", "uma", "pour", "avec", "dans", "les", "des", "du", "per",
+}
+
+
+def is_complete_seo_title(title: str) -> bool:
+    """
+    Verifica que un Metatitle tenga sentido cerrado y no esté cortado a mitad de frase
+    (no termine en preposiciones, artículos, conectores ni puntuación abierta).
+    """
+    if not title or not title.strip():
+        return False
+    clean = title.strip()
+    if clean[-1] in (":", ";", ",", "-", "–", "—", "|", "/", "(", "[", "¿", "¡"):
+        return False
+    tokens = re.findall(r"[\wáéíóúÁÉÍÓÚñÑüÜ]+", clean)
+    if len(tokens) < 4:
+        return False
+    last_word = tokens[-1].lower()
+    if last_word in DANGLING_END_WORDS:
+        return False
+    # Detectar patrón típico truncado ": Guía completa" / ": Todo sobre" sin objeto
+    lower_clean = clean.lower()
+    bad_suffixes = (
+        ": guía completa", ": guia completa", ": todo sobre", ": todo lo que",
+        ": cómo", ": como", ": mejores", ": los mejores", ": las mejores",
+    )
+    if any(lower_clean.endswith(bs) for bs in bad_suffixes):
+        return False
+    return True
 
 
 def estimate_serp_pixels(text: str, font_size_px: int = 20) -> int:
@@ -141,28 +184,62 @@ def _default_cta_for_language(language: str) -> str:
     return "¡Consulta la guía completa aquí!"
 
 
-def _fallback_clamp_meta_title(candidate: str, fallback_title: str) -> str:
-    """Ajusta el Metatitle de forma limpia sin cortar palabras si supera 60 caracteres o 580px."""
-    title = re.sub(r"\s+", " ", (candidate or fallback_title or "").strip()).strip('"')
-    if len(title) <= MAX_META_TITLE_CHARS and estimate_serp_pixels(title, 20) <= MAX_META_TITLE_PX:
-        return title
+def _fallback_clamp_meta_title(candidate: str, fallback_title: str, thematic: str = "") -> str:
+    """
+    Respaldo determinístico sin truncar frases a la mitad.
+    Nunca deja preposiciones o conectores colgando al final (como '... Guía completa para').
+    """
+    raw = re.sub(r"\s+", " ", (candidate or fallback_title or thematic or "").strip()).strip('"')
+    if (
+        raw
+        and len(raw) <= MAX_META_TITLE_CHARS
+        and estimate_serp_pixels(raw, 20) <= MAX_META_TITLE_PX
+        and is_complete_seo_title(raw)
+    ):
+        return raw
 
-    # Intentar recortar en separadores naturales (: | - –) si queda >= 40 chars
-    for sep in [" | ", " - ", " – ", ": "]:
-        if sep in title:
-            left = title.split(sep)[0].strip()
-            if 40 <= len(left) <= MAX_META_TITLE_CHARS and estimate_serp_pixels(left, 20) <= MAX_META_TITLE_PX:
-                return left
+    # 1. Si hay separador (: | - –), usar la parte principal izquierda y, si cabe, un cierre semántico corto
+    for sep in [": ", " | ", " - ", " – "]:
+        if sep in raw:
+            parts = raw.split(sep)
+            left = parts[0].strip()
+            right = sep.join(parts[1:]).strip()
+            # Si la parte derecha tiene un sustantivo corto inicial completo, probar conservarlo
+            if 22 <= len(left) <= MAX_META_TITLE_CHARS and estimate_serp_pixels(left, 20) <= MAX_META_TITLE_PX:
+                is_cal = bool(CALENDAR_KEYWORDS_RE.search(raw) or CALENDAR_KEYWORDS_RE.search(thematic or ""))
+                smart_suffixes = (
+                    [": Calendario y Puentes", ": Calendario Oficial", ": Fechas Clave"]
+                    if is_cal
+                    else [": Requisitos y Costos", ": Datos y Consejos", ": Claves de Viaje"]
+                )
+                for sfx in smart_suffixes:
+                    combined = f"{left}{sfx}"
+                    if (
+                        len(combined) <= MAX_META_TITLE_CHARS
+                        and estimate_serp_pixels(combined, 20) <= MAX_META_TITLE_PX
+                        and is_complete_seo_title(combined)
+                    ):
+                        return combined
+                if len(left) >= 34 and is_complete_seo_title(left):
+                    return left
 
-    words = title.split()
-    acc = ""
+    # 2. Recortar por palabras eliminando recursivamente conectores finales colgantes
+    words = raw.split()
+    kept: List[str] = []
     for w in words:
-        nxt = f"{acc} {w}".strip()
+        nxt = " ".join(kept + [w]).strip()
         if len(nxt) <= MAX_META_TITLE_CHARS and estimate_serp_pixels(nxt, 20) <= MAX_META_TITLE_PX:
-            acc = nxt
+            kept.append(w)
         else:
             break
-    return acc.rstrip(",;:-–| ") or title[:MAX_META_TITLE_CHARS].strip()
+
+    while kept:
+        candidate_str = " ".join(kept).rstrip(",;:-–| ")
+        if is_complete_seo_title(candidate_str):
+            return candidate_str
+        kept.pop()
+
+    return raw[:MAX_META_TITLE_CHARS].rstrip(",;:-–| ")
 
 
 def _fallback_clamp_meta_desc(candidate: str, article_text: str, language: str) -> str:
@@ -230,73 +307,184 @@ def ensure_optimal_seo_metadata(
     country: str,
     language: str,
     target_year: int,
+    force_regenerate: bool = False,
 ) -> Tuple[str, str]:
     """
-    Verifica que el Metatitle (50-60 chars, <=580px) y la Metadescription (125-155 chars,
-    <=920px, con CTA al final) cumplan estrictamente las mejores prácticas SEO/GEO.
-    Si el primer pase excedió límites o faltó alguno, ejecuta un micro-ajuste rápido con Gemini
-    y aplica validación final determinística.
+    Genera o valida el Metatitle (45-60 chars, <=580px, idea 100% completa y cerrada)
+    y la Metadescription (125-155 chars, <=920px, valor concreto + CTA persuasivo al final).
+    Solicita 3 variantes escalonadas en JSON para elegir siempre una redacción humana
+    100% completa dentro del límite exacto de píxeles, sin recortar palabras a mitad de frase.
     """
     title_ok = (
-        bool(meta_title)
+        not force_regenerate
+        and bool(meta_title)
         and MIN_META_TITLE_CHARS <= len(meta_title) <= MAX_META_TITLE_CHARS
         and estimate_serp_pixels(meta_title, 20) <= MAX_META_TITLE_PX
+        and is_complete_seo_title(meta_title)
     )
     desc_ok = (
-        bool(meta_desc)
+        not force_regenerate
+        and bool(meta_desc)
         and MIN_META_DESC_CHARS <= len(meta_desc) <= MAX_META_DESC_CHARS
         and estimate_serp_pixels(meta_desc, 13) <= MAX_META_DESC_PX
+        and not meta_desc.lower().startswith("el año ")
     )
 
     if title_ok and desc_ok:
         return meta_title, meta_desc
 
     refine_prompt = f"""
-Redacta ÚNICAMENTE el Metatitle y la Metadescription optimizados para SEO y GEO del siguiente artículo.
+Eres un especialista sénior en SEO On-Page, CTR en Google SERP y GEO (Generative Engine Optimization).
+Genera 3 opciones escalonadas de Metatitle y Metadescription para el siguiente artículo:
 
-Datos del artículo:
-- Temática: {thematic}
-- Título H1: {article_title}
-- País objetivo: {country}
+- Temática exacta: {thematic}
+- Título H1 del artículo: {article_title}
+- País de la audiencia: {country}
 - Idioma: {language}
 - Año objetivo: {target_year}
-- Borrador actual Metatitle ({len(meta_title)} chars): {meta_title or 'N/A'}
-- Borrador actual Metadescription ({len(meta_desc)} chars): {meta_desc or 'N/A'}
 
-REGLAS ESTRICTAS OBLIGATORIAS:
-1. META_TITLE:
-   - Exactamente entre 48 y 58 caracteres (MÁXIMO ABSOLUTO: 60 caracteres y 580 píxeles).
-   - Palabra clave principal al inicio, directo a la intención de búsqueda, alto CTR, sin comillas ni emojis.
-2. META_DESCRIPTION:
-   - Exactamente entre 130 y 152 caracteres (MÁXIMO ABSOLUTO: 155 caracteres y 920 píxeles).
-   - Resume el beneficio/dato concreto para SEO y motores generativos (GEO) y DEBE terminar obligatoriamente con un CTA claro y persuasivo al final (ej.: "¡Consulta todas las fechas aquí!", "¡Planifica tu viaje hoy!", "¡Revisa la guía completa!").
+REGLAS CRÍTICAS PARA UN METATITLE PERFECTO:
+1. SENTIDO 100% COMPLETO Y CERRADO: Cada Metatitle debe ser un titular autónomo, natural y gramaticalmente completo. PROHIBIDO cortar frases o terminar en preposiciones/conectores ("...para", "...de", "...con") y PROHIBIDO usar muletillas vacías como "Guía completa para...".
+2. KEYWORD + VALOR ESPECÍFICO DE ALTO CTR: Coloca la palabra clave principal y año al inicio y suma el gancho concreto que busca el usuario.
+   - Ejemplo EXCELENTE (56 chars): "Feriados 2027 en Argentina: Calendario Oficial y Puentes"
+   - Ejemplo EXCELENTE (55 chars): "Feriados Nacionales 2027 Argentina: Fechas y Fin Largos" -> mejor aún: "Feriados Nacionales 2027 Argentina: Calendario y Puentes" (56 chars)
+   - Ejemplo PROHIBIDO (inconcluso/genérico): "Feriados Nacionales 2027 en Argentina: Guía completa para"
+3. LONGITUD ESCALONADA EN LAS 3 OPCIONES (para garantizar encaje exacto en píxeles):
+   - Opción 1: entre 52 y 58 caracteres (máx. absoluto 60 caracteres).
+   - Opción 2: entre 47 y 54 caracteres.
+   - Opción 3: entre 42 y 49 caracteres.
 
-Responde SOLO con estas dos líneas exactas:
-META_TITLE: ...
-META_DESCRIPTION: ...
+REGLAS CRÍTICAS PARA UNA METADESCRIPTION PERFECTA:
+1. RESPUESTA DIRECTA DE VALOR (NO COPIES LA INTRODUCCIÓN): Prohibido empezar con frases genéricas como "El año 2027 se perfila como...". Ve directo a los datos concretos que incluye el artículo (ej. "Conoce todos los feriados nacionales 2027 en Argentina: calendario oficial, puentes turísticos, fines de semana largos y días no laborables. ¡Planifica tu viaje hoy!").
+2. CTA OBLIGATORIO AL FINAL: Termina siempre con un llamado a la acción persuasivo y natural acorde al tema (ej. "¡Consulta el calendario completo!", "¡Organiza tus escapadas hoy!", "¡Revisa todas las fechas aquí!").
+3. LONGITUD ESCALONADA EN LAS 3 OPCIONES:
+   - Opción 1: entre 140 y 153 caracteres (máx. absoluto 155 caracteres).
+   - Opción 2: entre 130 y 144 caracteres.
+   - Opción 3: entre 120 y 134 caracteres.
+
+Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
+{{
+  "candidates": [
+    {{"meta_title": "...", "meta_description": "..."}},
+    {{"meta_title": "...", "meta_description": "..."}},
+    {{"meta_title": "...", "meta_description": "..."}}
+  ]
+}}
 """.strip()
 
-    try:
-        cfg = types.GenerateContentConfig(
-            temperature=0.35,
-            max_output_tokens=220,
-        )
-        resp = client.models.generate_content(
-            model=model_name,
-            contents=refine_prompt,
-            config=cfg,
-        )
-        _, new_mt, new_md = extract_and_strip_seo_metadata(resp.text or "")
-        if new_mt:
-            meta_title = new_mt
-        if new_md:
-            meta_desc = new_md
-    except Exception as e_ref:
-        print(f"[META] Micro-ajuste omitido, aplicando ajuste determinístico: {e_ref}", flush=True)
+    mt_candidates: List[str] = []
+    md_candidates: List[str] = []
+    if title_ok:
+        mt_candidates.append(meta_title)
+    if desc_ok:
+        md_candidates.append(meta_desc)
 
-    final_title = _fallback_clamp_meta_title(meta_title, article_title)
-    final_desc = _fallback_clamp_meta_desc(meta_desc, article_text, language)
+    models_try = [model_name, "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+    seen_m = set()
+    for m_try in models_try:
+        if not m_try or m_try in seen_m:
+            continue
+        seen_m.add(m_try)
+        try:
+            cfg = types.GenerateContentConfig(
+                temperature=0.35,
+                max_output_tokens=500,
+                response_mime_type="application/json",
+            )
+            resp = client.models.generate_content(
+                model=m_try,
+                contents=refine_prompt,
+                config=cfg,
+            )
+            raw_json = (resp.text or "").strip()
+            raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json, flags=re.IGNORECASE).strip()
+            parsed = json.loads(raw_json)
+            for item in parsed.get("candidates", []):
+                if isinstance(item, dict):
+                    c_mt = str(item.get("meta_title", "")).strip().strip('"')
+                    c_md = str(item.get("meta_description", "")).strip().strip('"')
+                    if c_mt:
+                        mt_candidates.append(c_mt)
+                    if c_md:
+                        md_candidates.append(c_md)
+            if mt_candidates and md_candidates:
+                break
+        except Exception as e_ref:
+            print(f"[META] Intento JSON en '{m_try}' omitido: {e_ref}", flush=True)
+            continue
+
+    # Seleccionar el mejor Metatitle 100% completo y dentro de límites de caracteres y píxeles
+    best_title = ""
+    best_title_score = -1
+    for c_mt in mt_candidates:
+        c_clean = re.sub(r"\s+", " ", c_mt).strip()
+        px = estimate_serp_pixels(c_clean, 20)
+        if 38 <= len(c_clean) <= MAX_META_TITLE_CHARS and px <= MAX_META_TITLE_PX and is_complete_seo_title(c_clean):
+            # Priorizar el punto dulce entre 48 y 58 caracteres
+            score = 100 - abs(54 - len(c_clean))
+            if score > best_title_score:
+                best_title_score = score
+                best_title = c_clean
+
+    # Seleccionar la mejor Metadescription dentro de límites de caracteres y píxeles
+    best_desc = ""
+    best_desc_score = -1
+    for c_md in md_candidates:
+        c_clean = re.sub(r"\s+", " ", c_md).strip()
+        px = estimate_serp_pixels(c_clean, 13)
+        if 115 <= len(c_clean) <= MAX_META_DESC_CHARS and px <= MAX_META_DESC_PX and c_clean[-1:] in (".", "!", "?"):
+            score = 100 - abs(145 - len(c_clean))
+            if score > best_desc_score:
+                best_desc_score = score
+                best_desc = c_clean
+
+    final_title = best_title or _fallback_clamp_meta_title(
+        mt_candidates[0] if mt_candidates else meta_title,
+        article_title,
+        thematic=thematic,
+    )
+    final_desc = best_desc or _fallback_clamp_meta_desc(
+        md_candidates[0] if md_candidates else meta_desc,
+        article_text,
+        language,
+    )
     return final_title, final_desc
+
+
+def generate_standalone_seo_metadata(
+    api_key: str,
+    article_title: str,
+    article_text: str,
+    thematic: str,
+    country: str = "Argentina",
+    language: str = "Español",
+    model_name: str = "gemini-3.1-flash-lite",
+) -> Tuple[str, str]:
+    """
+    Genera o regenera de forma independiente un Metatitle y una Metadescription
+    perfectos con Gemini (útil tanto para el botón 'Regenerar Metadatos' como
+    para actualizar artículos antiguos guardados en Memoria).
+    """
+    if not api_key or not api_key.strip():
+        return (
+            _fallback_clamp_meta_title("", article_title, thematic=thematic),
+            _fallback_clamp_meta_desc("", article_text, language),
+        )
+    client = genai.Client(api_key=api_key.strip())
+    target_year = extract_target_year(thematic or article_title, datetime.now().year)
+    return ensure_optimal_seo_metadata(
+        client=client,
+        model_name=model_name,
+        meta_title="",
+        meta_desc="",
+        article_title=article_title,
+        article_text=article_text,
+        thematic=thematic or article_title,
+        country=country,
+        language=language,
+        target_year=target_year,
+        force_regenerate=True,
+    )
 
 
 def extract_target_year(thematic: str, default_year: int) -> int:
