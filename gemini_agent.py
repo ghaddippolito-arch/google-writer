@@ -32,6 +32,272 @@ CALENDAR_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Límites recomendados SEO / GEO para Google SERP
+MAX_META_TITLE_CHARS = 60
+MIN_META_TITLE_CHARS = 42
+MAX_META_TITLE_PX = 580
+
+MAX_META_DESC_CHARS = 155
+MIN_META_DESC_CHARS = 120
+MAX_META_DESC_PX = 920
+
+
+def estimate_serp_pixels(text: str, font_size_px: int = 20) -> int:
+    """
+    Calcula el ancho estimado en píxeles en Google SERP (tipografía Arial proporcional).
+    - Title en Google Desktop: ~20px Arial (límite seguro: <= 580px, máx. truncamiento ~600px).
+    - Meta Description en Google Desktop: ~14px Arial (límite seguro: <= 920px).
+    """
+    if not text:
+        return 0
+
+    scale = font_size_px / 20.0
+    narrow_chars = set("ilj!.,:;'| ")
+    semi_narrow_chars = set("tfr-()[]{}/\\\"")
+    compact_lower_chars = set("sczvxykJ1")
+    wide_lower_chars = set("mw")
+    wide_upper_chars = set("MWGOQ@%&")
+
+    total_px = 0.0
+    for ch in text:
+        if ch in narrow_chars:
+            w = 5.0
+        elif ch in semi_narrow_chars:
+            w = 6.3
+        elif ch in compact_lower_chars:
+            w = 10.0
+        elif ch in wide_upper_chars:
+            w = 16.8
+        elif ch in wide_lower_chars:
+            w = 16.0
+        elif ch.isupper():
+            w = 13.2
+        elif ch.isdigit():
+            w = 11.1
+        else:
+            w = 11.0
+        total_px += w * scale
+
+    return int(round(total_px))
+
+
+def extract_and_strip_seo_metadata(raw_text: str) -> Tuple[str, str, str]:
+    """
+    Extrae META_TITLE y META_DESCRIPTION del inicio o final de la respuesta del modelo
+    y los elimina por completo del cuerpo Markdown del artículo para no contaminar el texto.
+    Retorna (clean_body_markdown, meta_title, meta_description).
+    """
+    if not raw_text:
+        return "", "", ""
+
+    text = raw_text.strip()
+    fence_match = re.match(r"^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    meta_title = ""
+    meta_desc = ""
+    kept_lines: List[str] = []
+
+    mt_re = re.compile(
+        r"^\s*(?:[-*#>]+\s*)?(?:\*\*)?META[_\s-]?TITLE(?:\*\*)?\s*:\s*(.+)$",
+        re.IGNORECASE,
+    )
+    md_re = re.compile(
+        r"^\s*(?:[-*#>]+\s*)?(?:\*\*)?META[_\s-]?DESCRIPTION(?:\*\*)?\s*:\s*(.+)$",
+        re.IGNORECASE,
+    )
+
+    for line in text.replace("\r\n", "\n").split("\n"):
+        m_title = mt_re.match(line)
+        if m_title and not meta_title:
+            val = m_title.group(1).strip().strip('"').strip("'").strip("*").strip()
+            meta_title = val
+            continue
+
+        m_desc = md_re.match(line)
+        if m_desc and not meta_desc:
+            val = m_desc.group(1).strip().strip('"').strip("'").strip("*").strip()
+            meta_desc = val
+            continue
+
+        kept_lines.append(line)
+
+    return "\n".join(kept_lines).strip(), meta_title, meta_desc
+
+
+def _default_cta_for_language(language: str) -> str:
+    lang = (language or "Español").lower()
+    if "ingl" in lang:
+        return "Read the full guide!"
+    if "portugu" in lang:
+        return "Confira o guia completo!"
+    if "franc" in lang:
+        return "Consultez le guide complet !"
+    if "ital" in lang:
+        return "Scopri la guida completa!"
+    if "alem" in lang:
+        return "Jetzt den kompletten Guide lesen!"
+    return "¡Consulta la guía completa aquí!"
+
+
+def _fallback_clamp_meta_title(candidate: str, fallback_title: str) -> str:
+    """Ajusta el Metatitle de forma limpia sin cortar palabras si supera 60 caracteres o 580px."""
+    title = re.sub(r"\s+", " ", (candidate or fallback_title or "").strip()).strip('"')
+    if len(title) <= MAX_META_TITLE_CHARS and estimate_serp_pixels(title, 20) <= MAX_META_TITLE_PX:
+        return title
+
+    # Intentar recortar en separadores naturales (: | - –) si queda >= 40 chars
+    for sep in [" | ", " - ", " – ", ": "]:
+        if sep in title:
+            left = title.split(sep)[0].strip()
+            if 40 <= len(left) <= MAX_META_TITLE_CHARS and estimate_serp_pixels(left, 20) <= MAX_META_TITLE_PX:
+                return left
+
+    words = title.split()
+    acc = ""
+    for w in words:
+        nxt = f"{acc} {w}".strip()
+        if len(nxt) <= MAX_META_TITLE_CHARS and estimate_serp_pixels(nxt, 20) <= MAX_META_TITLE_PX:
+            acc = nxt
+        else:
+            break
+    return acc.rstrip(",;:-–| ") or title[:MAX_META_TITLE_CHARS].strip()
+
+
+def _fallback_clamp_meta_desc(candidate: str, article_text: str, language: str) -> str:
+    """Asegura que la Metadescription respete <=155 chars / <=920px e incluya un CTA final."""
+    cta = _default_cta_for_language(language)
+    desc = re.sub(r"\s+", " ", (candidate or "").strip()).strip('"')
+
+    if not desc:
+        # Construir desde el primer párrafo útil del artículo
+        for line in (article_text or "").splitlines():
+            st_line = line.strip()
+            if st_line and not st_line.startswith("#") and not st_line.startswith("|") and not st_line.startswith(">"):
+                clean_p = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", st_line)
+                clean_p = re.sub(r"[*_`]", "", clean_p)
+                desc = clean_p
+                break
+
+    if (
+        desc
+        and len(desc) <= MAX_META_DESC_CHARS
+        and estimate_serp_pixels(desc, 14) <= MAX_META_DESC_PX
+    ):
+        return desc
+
+    # Reservar espacio para el CTA al final
+    max_body_chars = MAX_META_DESC_CHARS - len(cta) - 1
+    sentences = re.split(r"(?<=[\.\!\?])\s+", desc)
+    base = ""
+    for s in sentences:
+        s_clean = s.strip()
+        if not s_clean:
+            continue
+        candidate_base = f"{base} {s_clean}".strip()
+        full_try = f"{candidate_base} {cta}".strip()
+        if len(full_try) <= MAX_META_DESC_CHARS and estimate_serp_pixels(full_try, 14) <= MAX_META_DESC_PX:
+            base = candidate_base
+        else:
+            break
+
+    if not base:
+        words = desc.split()
+        acc = ""
+        for w in words:
+            nxt = f"{acc} {w}".strip()
+            full_try = f"{nxt.rstrip('.,;:- ')}. {cta}"
+            if len(nxt) <= max_body_chars and len(full_try) <= MAX_META_DESC_CHARS and estimate_serp_pixels(full_try, 14) <= MAX_META_DESC_PX:
+                acc = nxt
+            else:
+                break
+        base = acc.rstrip(".,;:- ") + "."
+
+    if not base.endswith((".", "!", "?")):
+        base += "."
+    return f"{base} {cta}".strip()
+
+
+def ensure_optimal_seo_metadata(
+    client: genai.Client,
+    model_name: str,
+    meta_title: str,
+    meta_desc: str,
+    article_title: str,
+    article_text: str,
+    thematic: str,
+    country: str,
+    language: str,
+    target_year: int,
+) -> Tuple[str, str]:
+    """
+    Verifica que el Metatitle (50-60 chars, <=580px) y la Metadescription (125-155 chars,
+    <=920px, con CTA al final) cumplan estrictamente las mejores prácticas SEO/GEO.
+    Si el primer pase excedió límites o faltó alguno, ejecuta un micro-ajuste rápido con Gemini
+    y aplica validación final determinística.
+    """
+    title_ok = (
+        bool(meta_title)
+        and MIN_META_TITLE_CHARS <= len(meta_title) <= MAX_META_TITLE_CHARS
+        and estimate_serp_pixels(meta_title, 20) <= MAX_META_TITLE_PX
+    )
+    desc_ok = (
+        bool(meta_desc)
+        and MIN_META_DESC_CHARS <= len(meta_desc) <= MAX_META_DESC_CHARS
+        and estimate_serp_pixels(meta_desc, 14) <= MAX_META_DESC_PX
+    )
+
+    if title_ok and desc_ok:
+        return meta_title, meta_desc
+
+    refine_prompt = f"""
+Redacta ÚNICAMENTE el Metatitle y la Metadescription optimizados para SEO y GEO del siguiente artículo.
+
+Datos del artículo:
+- Temática: {thematic}
+- Título H1: {article_title}
+- País objetivo: {country}
+- Idioma: {language}
+- Año objetivo: {target_year}
+- Borrador actual Metatitle ({len(meta_title)} chars): {meta_title or 'N/A'}
+- Borrador actual Metadescription ({len(meta_desc)} chars): {meta_desc or 'N/A'}
+
+REGLAS ESTRICTAS OBLIGATORIAS:
+1. META_TITLE:
+   - Exactamente entre 48 y 58 caracteres (MÁXIMO ABSOLUTO: 60 caracteres y 580 píxeles).
+   - Palabra clave principal al inicio, directo a la intención de búsqueda, alto CTR, sin comillas ni emojis.
+2. META_DESCRIPTION:
+   - Exactamente entre 130 y 152 caracteres (MÁXIMO ABSOLUTO: 155 caracteres y 920 píxeles).
+   - Resume el beneficio/dato concreto para SEO y motores generativos (GEO) y DEBE terminar obligatoriamente con un CTA claro y persuasivo al final (ej.: "¡Consulta todas las fechas aquí!", "¡Planifica tu viaje hoy!", "¡Revisa la guía completa!").
+
+Responde SOLO con estas dos líneas exactas:
+META_TITLE: ...
+META_DESCRIPTION: ...
+""".strip()
+
+    try:
+        cfg = types.GenerateContentConfig(
+            temperature=0.35,
+            max_output_tokens=220,
+        )
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=refine_prompt,
+            config=cfg,
+        )
+        _, new_mt, new_md = extract_and_strip_seo_metadata(resp.text or "")
+        if new_mt:
+            meta_title = new_mt
+        if new_md:
+            meta_desc = new_md
+    except Exception as e_ref:
+        print(f"[META] Micro-ajuste omitido, aplicando ajuste determinístico: {e_ref}", flush=True)
+
+    final_title = _fallback_clamp_meta_title(meta_title, article_title)
+    final_desc = _fallback_clamp_meta_desc(meta_desc, article_text, language)
+    return final_title, final_desc
+
 
 def extract_target_year(thematic: str, default_year: int) -> int:
     """
@@ -518,8 +784,19 @@ Debes respaldar los datos oficiales, leyes, calendarios gubernamentales, organis
 
 ---
 
+### 🏷️ METADATOS SEO & GEO OBLIGATORIOS (AL INICIO DE TU RESPUESTA):
+Antes del `# Título H1`, escribe en las **dos primeras líneas** el Metatitle y la Metadescription cumpliendo estas mejores prácticas de SEO y GEO:
+- `META_TITLE:` Entre **50 y 58 caracteres** (máximo estricto **60 caracteres / 580 píxeles** para no truncarse en Google). Ubica la palabra clave principal y entidad/año al inicio, con propuesta de valor clara y alto CTR (diferenciado y más conciso que el H1, sin emojis ni comillas).
+- `META_DESCRIPTION:` Entre **135 y 152 caracteres** (máximo estricto **155 caracteres / 920 píxeles**). Resume con precisión qué resuelve el artículo (ideal para CTR en SERP y extracción en motores generativos GEO) e **incluye OBLIGATORIAMENTE un CTA (llamado a la acción) persuasivo al final** (por ejemplo: *"¡Consulta el calendario completo aquí!"*, *"¡Planifica tu próximo viaje hoy!"*, *"¡Revisa todos los requisitos ahora!"*).
+
+Formato exacto de las dos primeras líneas antes del H1:
+META_TITLE: [tu metatitle aquí]
+META_DESCRIPTION: [tu metadescription con CTA al final aquí]
+
+---
+
 ### ✍️ GUÍA DE FLUJO EDITORIAL (+1500 PALABRAS REALES):
-1. **`# Título H1` único al inicio:** Claro, atractivo, directo a la intención de búsqueda principal y con la palabra clave central.
+1. **`# Título H1` único (justo debajo de META_TITLE y META_DESCRIPTION):** Claro, atractivo, directo a la intención de búsqueda principal y con la palabra clave central.
 2. **Introducción periodística directa (2 a 3 párrafos):** Engancha al lector respondiendo de inmediato qué va a encontrar y el dato más relevante de {target_year}, sin introducciones vacías ni frases cliché.
 3. **Resumen ágil inicial (H2 natural o bloque breve de claves):** 3 a 5 viñetas concisas con los datos esenciales para quien busca una respuesta rápida (optimizado para AI Overviews / GEO), usando un subtítulo natural adaptado al tema.
 4. **Cuerpo central profundo (5 a 7 secciones `##` H2 con subsecciones `###` H3 cuando aporten claridad):**
@@ -530,7 +807,7 @@ Debes respaldar los datos oficiales, leyes, calendarios gubernamentales, organis
    - Incluye **5 o 6 preguntas reales** que los usuarios formulan en Google y motores de IA sobre `{thematic}`, redactadas como `### ¿Pregunta?` seguidas de respuestas directas, precisas y autosuficientes.
    - **Termina el artículo exactamente al finalizar la última respuesta de las preguntas frecuentes** (sin sección de fuentes y sin sección de conclusión).
 
-**RECORDATORIO FINAL:** Empieza directamente con `# Título H1`. No envuelvas la respuesta en bloques de código Markdown. Supera las **1500 palabras** con información rigurosa, exhaustiva y 100% útil.
+**RECORDATORIO FINAL:** Empieza con las dos líneas `META_TITLE:` y `META_DESCRIPTION:`, seguidas inmediatamente por `# Título H1`. No envuelvas la respuesta en bloques de código Markdown. Supera las **1500 palabras** con información rigurosa, exhaustiva y 100% útil.
 """.strip()
 
 
@@ -658,7 +935,8 @@ def generate_seo_article(
         )
 
     raw_text = response.text or ""
-    article_text = clean_generated_markdown(raw_text)
+    body_without_meta, raw_meta_title, raw_meta_desc = extract_and_strip_seo_metadata(raw_text)
+    article_text = clean_generated_markdown(body_without_meta)
 
     # Extraer enlaces markdown generados en el texto para enriquecer la pestaña de fuentes
     markdown_links = re.findall(r"\[([^\]]+)\]\((https?://[^\)]+)\)", article_text)
@@ -693,10 +971,26 @@ def generate_seo_article(
             title = clean_line.lstrip("#").strip()
             break
 
+    # Validar y optimizar Metatitle y Metadescription según límites de caracteres y píxeles SERP
+    meta_title, meta_description = ensure_optimal_seo_metadata(
+        client=client,
+        model_name=used_model,
+        meta_title=raw_meta_title,
+        meta_desc=raw_meta_desc,
+        article_title=title,
+        article_text=article_text,
+        thematic=thematic,
+        country=country,
+        language=language,
+        target_year=target_year,
+    )
+
     return {
         "text": article_text,
         "word_count": word_count,
         "title": title,
+        "meta_title": meta_title,
+        "meta_description": meta_description,
         "sources": all_sources,
         "search_queries": search_queries,
         "model_used": used_model

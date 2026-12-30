@@ -118,6 +118,8 @@ def save_article_to_memory(
         "formatted_date": now.strftime("%d/%m/%Y, %H:%M"),
         "thematic": thematic.strip(),
         "title": article_data.get("title") or thematic.strip(),
+        "meta_title": article_data.get("meta_title", ""),
+        "meta_description": article_data.get("meta_description", ""),
         "category": category,
         "subcategory": subcategory,
         "country": country,
@@ -410,6 +412,12 @@ def render_memory_view() -> None:
                     st.markdown(f"**⏱️ Tiempo estimado:** ~{art.get('reading_time_min', 5)} min")
                     st.markdown(f"**🤖 Modelo:** `{art.get('model_used', 'Gemini')}`")
 
+                if art.get("meta_title") or art.get("meta_description"):
+                    st.markdown(
+                        f"**🏷️ Metatitle:** `{art.get('meta_title', '')}`  \n"
+                        f"**📝 Metadescription:** {art.get('meta_description', '')}"
+                    )
+
                 st.markdown("<br>", unsafe_allow_html=True)
 
                 # Botones de acción
@@ -469,14 +477,23 @@ def render_memory_view() -> None:
 
                 with b2:
                     if st.button("👁️ Cargar en el Redactor", key=f"load_art_{art_id}", type="primary" if has_doc else "secondary", use_container_width=True):
+                        from gemini_agent import _fallback_clamp_meta_title, _fallback_clamp_meta_desc
+                        loaded_mt = art.get("meta_title") or _fallback_clamp_meta_title("", art.get("title", ""))
+                        loaded_md = art.get("meta_description") or _fallback_clamp_meta_desc(
+                            "", art.get("markdown_text", ""), art.get("language", "Español")
+                        )
                         st.session_state.article_data = {
                             "title": art.get("title"),
+                            "meta_title": loaded_mt,
+                            "meta_description": loaded_md,
                             "text": art.get("markdown_text"),
                             "word_count": art.get("word_count", 0),
                             "sources": art.get("sources", []),
                             "search_queries": art.get("search_queries", []),
                             "model_used": art.get("model_used", "")
                         }
+                        st.session_state["seo_meta_title_input"] = loaded_mt
+                        st.session_state["seo_meta_desc_input"] = loaded_md
                         st.session_state.active_thematic = art.get("thematic", "")
                         st.session_state.google_doc_url = art.get("google_doc_url")
                         st.session_state.google_doc_id = art.get("google_doc_id")

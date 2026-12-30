@@ -196,6 +196,8 @@ def markdown_to_cms_html(
     full_document: bool = False,
     include_container: bool = True,
     language: str = "Español",
+    meta_title: str = "",
+    meta_description: str = "",
 ) -> str:
     """
     Convierte el contenido Markdown del artículo en código HTML5 limpio, semántico
@@ -254,14 +256,19 @@ def markdown_to_cms_html(
         return wrapped_body
 
     lang_code = LANG_ISO_MAP.get(language, "es")
-    escaped_title = html.escape(title or "Artículo SEO")
+    escaped_title = html.escape(meta_title or title or "Artículo SEO")
+    meta_desc_tag = (
+        f'\n  <meta name="description" content="{html.escape(meta_description)}">'
+        if meta_description
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="{lang_code}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{escaped_title}</title>
+  <title>{escaped_title}</title>{meta_desc_tag}
   <style>
     body {{
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;

@@ -23,7 +23,16 @@ from config import (
     GEMINI_MODELS,
     GOOGLE_SCOPES
 )
-from gemini_agent import generate_seo_article
+from gemini_agent import (
+    generate_seo_article,
+    estimate_serp_pixels,
+    MAX_META_TITLE_CHARS,
+    MAX_META_TITLE_PX,
+    MAX_META_DESC_CHARS,
+    MAX_META_DESC_PX,
+    _fallback_clamp_meta_title,
+    _fallback_clamp_meta_desc,
+)
 from html_exporter import markdown_to_cms_html
 from google_docs_exporter import (
     get_stored_credentials,
@@ -443,6 +452,8 @@ if generate_btn:
                         model_name=gemini_model
                     )
                     st.session_state.article_data = article_result
+                    st.session_state["seo_meta_title_input"] = article_result.get("meta_title", "")
+                    st.session_state["seo_meta_desc_input"] = article_result.get("meta_description", "")
                     num_src = len(article_result.get("sources", []))
                     st.write(f"✅ Artículo redactado exitosamente: **{article_result['word_count']} palabras** y **{num_src} fuentes verificadas**.")
                     
@@ -593,6 +604,126 @@ if st.session_state.article_data:
     with m4:
         st.metric(label="🤖 Modelo Utilizado", value=data.get("model_used", gemini_model))
 
+    # ==========================================
+    # CAMPOS AUTOCOMPLETADOS: METATITLE & METADESCRIPTION (SEO / GEO)
+    # ==========================================
+    default_mt = data.get("meta_title") or _fallback_clamp_meta_title("", data.get("title", ""))
+    default_md = data.get("meta_description") or _fallback_clamp_meta_desc("", data.get("text", ""), language)
+    if "seo_meta_title_input" not in st.session_state or not st.session_state.get("seo_meta_title_input"):
+        st.session_state["seo_meta_title_input"] = default_mt
+    if "seo_meta_desc_input" not in st.session_state or not st.session_state.get("seo_meta_desc_input"):
+        st.session_state["seo_meta_desc_input"] = default_md
+
+    st.markdown("### 🏷️ Metadatos SEO & GEO (Autocompletados)")
+    meta_col1, meta_col2 = st.columns(2)
+
+    with meta_col1:
+        current_meta_title = st.text_input(
+            "Metatitle:",
+            key="seo_meta_title_input",
+            help="Optimizado para SEO/GEO: palabra clave al inicio, máx. 60 caracteres o 580 píxeles en Google SERP."
+        )
+        data["meta_title"] = current_meta_title
+        mt_chars = len(current_meta_title)
+        mt_px = estimate_serp_pixels(current_meta_title, font_size_px=20)
+        if 38 <= mt_chars <= MAX_META_TITLE_CHARS and mt_px <= MAX_META_TITLE_PX:
+            mt_badge = "✅ Óptimo SEO/GEO"
+            mt_color = "#22c55e"
+        elif mt_chars > MAX_META_TITLE_CHARS or mt_px > MAX_META_TITLE_PX:
+            mt_badge = "⚠️ Riesgo de truncamiento en SERP"
+            mt_color = "#ef4444"
+        else:
+            mt_badge = "ℹ️ Corto (espacio disponible)"
+            mt_color = "#f59e0b"
+
+        st.markdown(
+            f'<div style="font-size:0.85rem; margin-top:-6px; margin-bottom:6px; color:{mt_color}; font-weight:600;">'
+            f'📏 {mt_chars} / {MAX_META_TITLE_CHARS} caracteres &nbsp;•&nbsp; '
+            f'~{mt_px} / {MAX_META_TITLE_PX} px &nbsp;•&nbsp; {mt_badge}</div>',
+            unsafe_allow_html=True,
+        )
+        mt_js = json.dumps(current_meta_title).replace("</", "<\\/")
+        components.html(
+            f"""
+            <div style="margin:0;padding:0;">
+              <button id="cp-mt" style="
+                padding:6px 14px; background:#1a73e8; color:#ffffff; border:none;
+                border-radius:6px; font-family:system-ui,-apple-system,sans-serif; font-size:12.5px;
+                font-weight:600; cursor:pointer;">📋 Copiar Metatitle</button>
+            </div>
+            <script>
+              const b = document.getElementById('cp-mt');
+              const val = {mt_js};
+              b.onclick = async () => {{
+                try {{ await navigator.clipboard.writeText(val); }}
+                catch(e) {{
+                  const t = document.createElement('textarea'); t.value = val;
+                  document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove();
+                }}
+                b.textContent = '✅ ¡Metatitle copiado!';
+                b.style.background = '#188038';
+                setTimeout(() => {{ b.textContent = '📋 Copiar Metatitle'; b.style.background = '#1a73e8'; }}, 2000);
+              }};
+            </script>
+            """,
+            height=38,
+        )
+
+    with meta_col2:
+        current_meta_desc = st.text_area(
+            "Metadescription (con CTA):",
+            key="seo_meta_desc_input",
+            height=68,
+            help="Optimizada para SEO/GEO: resumen directo de valor + CTA final, máx. 155 caracteres o 920 píxeles en Google SERP."
+        )
+        data["meta_description"] = current_meta_desc
+        md_chars = len(current_meta_desc)
+        md_px = estimate_serp_pixels(current_meta_desc, font_size_px=14)
+        if 115 <= md_chars <= MAX_META_DESC_CHARS and md_px <= MAX_META_DESC_PX:
+            md_badge = "✅ Óptimo SEO/GEO + CTA"
+            md_color = "#22c55e"
+        elif md_chars > MAX_META_DESC_CHARS or md_px > MAX_META_DESC_PX:
+            md_badge = "⚠️ Riesgo de truncamiento en SERP"
+            md_color = "#ef4444"
+        else:
+            md_badge = "ℹ️ Corta (espacio disponible)"
+            md_color = "#f59e0b"
+
+        st.markdown(
+            f'<div style="font-size:0.85rem; margin-top:-6px; margin-bottom:6px; color:{md_color}; font-weight:600;">'
+            f'📏 {md_chars} / {MAX_META_DESC_CHARS} caracteres &nbsp;•&nbsp; '
+            f'~{md_px} / {MAX_META_DESC_PX} px &nbsp;•&nbsp; {md_badge}</div>',
+            unsafe_allow_html=True,
+        )
+        md_js = json.dumps(current_meta_desc).replace("</", "<\\/")
+        components.html(
+            f"""
+            <div style="margin:0;padding:0;">
+              <button id="cp-md" style="
+                padding:6px 14px; background:#1a73e8; color:#ffffff; border:none;
+                border-radius:6px; font-family:system-ui,-apple-system,sans-serif; font-size:12.5px;
+                font-weight:600; cursor:pointer;">📋 Copiar Metadescription</button>
+            </div>
+            <script>
+              const b = document.getElementById('cp-md');
+              const val = {md_js};
+              b.onclick = async () => {{
+                try {{ await navigator.clipboard.writeText(val); }}
+                catch(e) {{
+                  const t = document.createElement('textarea'); t.value = val;
+                  document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove();
+                }}
+                b.textContent = '✅ ¡Metadescription copiada!';
+                b.style.background = '#188038';
+                setTimeout(() => {{ b.textContent = '📋 Copiar Metadescription'; b.style.background = '#1a73e8'; }}, 2000);
+              }};
+            </script>
+            """,
+            height=38,
+        )
+
+    st.markdown("<div style='margin-bottom: 8px;'></div>", unsafe_allow_html=True)
+
     # Pestañas de visualización
     tab_preview, tab_markdown, tab_html, tab_sources, tab_images = st.tabs([
         "📖 Vista Previa del Artículo",
@@ -658,7 +789,9 @@ if st.session_state.article_data:
             omit_h1=html_omit_h1,
             full_document=html_full_doc,
             include_container=html_container,
-            language=language
+            language=language,
+            meta_title=data.get("meta_title", ""),
+            meta_description=data.get("meta_description", ""),
         )
 
         btn_c1, btn_c2 = st.columns([1, 1])
