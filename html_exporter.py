@@ -1,7 +1,8 @@
 """
 Módulo de conversión de artículos Markdown a código HTML semántico y limpio,
-optimizado para copiar y pegar directamente en cualquier CMS (WordPress, Ghost,
-Webflow, Drupal, HubSpot, Shopify, etc.) o procesador de código.
+con contenedor centrado y márgenes laterales responsivos listos para pegar en
+cualquier CMS (Assist Card CMS, WordPress, Ghost, Webflow, Drupal, Sitecore, etc.)
+o procesador de código.
 """
 
 import html
@@ -90,12 +91,110 @@ def _add_external_link_attrs(html_body: str) -> str:
     )
 
 
+def _apply_cms_editorial_styles(html_body: str) -> str:
+    """
+    Aplica estilos inline de espaciado, tablas responsivas y citas destacadas
+    respetando la tipografía y los colores de marca nativos del CMS.
+    """
+    styled = html_body
+
+    # Encabezados y párrafos con márgenes verticales limpios (sin pisar font-family ni color del CMS)
+    styled = re.sub(
+        r"<h1>",
+        '<h1 style="margin-top: 0; margin-bottom: 20px; line-height: 1.25;">',
+        styled,
+    )
+    styled = re.sub(
+        r"<h2>",
+        '<h2 style="margin-top: 36px; margin-bottom: 16px; line-height: 1.3;">',
+        styled,
+    )
+    styled = re.sub(
+        r"<h3>",
+        '<h3 style="margin-top: 26px; margin-bottom: 12px; line-height: 1.35;">',
+        styled,
+    )
+    styled = re.sub(
+        r"<p>",
+        '<p style="margin-top: 0; margin-bottom: 16px; line-height: 1.7;">',
+        styled,
+    )
+
+    # Listas con sangría cómoda para que las viñetas nunca queden pegadas al borde
+    styled = re.sub(
+        r"<ul>",
+        '<ul style="margin-top: 0; margin-bottom: 20px; padding-left: 24px; line-height: 1.7;">',
+        styled,
+    )
+    styled = re.sub(
+        r"<ol>",
+        '<ol style="margin-top: 0; margin-bottom: 20px; padding-left: 24px; line-height: 1.7;">',
+        styled,
+    )
+    styled = re.sub(
+        r"<li>",
+        '<li style="margin-bottom: 8px;">',
+        styled,
+    )
+
+    # Tablas responsivas con scroll horizontal en móviles y celdas con padding claro
+    styled = re.sub(
+        r"<table>",
+        '<div style="width: 100%; overflow-x: auto; margin: 24px 0;">\n'
+        '<table style="width: 100%; border-collapse: collapse; margin: 0;">',
+        styled,
+    )
+    styled = re.sub(
+        r"</table>",
+        "</table>\n</div>",
+        styled,
+    )
+    styled = re.sub(
+        r"<th(?:\s+style=\"[^\"]*\")?>",
+        '<th style="text-align: left; padding: 12px 14px; background-color: #f4f6f8; '
+        'border-bottom: 2px solid #d0d7de; font-weight: 700;">',
+        styled,
+    )
+    styled = re.sub(
+        r"<td(?:\s+style=\"[^\"]*\")?>",
+        '<td style="text-align: left; padding: 10px 14px; border-bottom: 1px solid #e5e7eb; '
+        'vertical-align: top;">',
+        styled,
+    )
+
+    # Blockquotes (ej. Consejo de experto) con recuadro editorial limpio
+    def style_blockquote(match: re.Match) -> str:
+        inner = match.group(1).strip()
+        # Quitar margin-bottom extra al último párrafo dentro del blockquote
+        inner = re.sub(
+            r'<p style="margin-top: 0; margin-bottom: 16px; line-height: 1.7;">([\s\S]*?)</p>\s*$',
+            r'<p style="margin: 0; line-height: 1.7;">\1</p>',
+            inner,
+        )
+        return (
+            '<blockquote style="margin: 24px 0; padding: 16px 20px; '
+            'border-left: 4px solid #475569; background-color: #f8f9fa; '
+            'border-radius: 0 6px 6px 0;">\n'
+            f"{inner}\n"
+            "</blockquote>"
+        )
+
+    styled = re.sub(
+        r"<blockquote>\s*([\s\S]*?)\s*</blockquote>",
+        style_blockquote,
+        styled,
+    )
+
+    return styled
+
+
 def markdown_to_cms_html(
     markdown_text: str,
     title: str = "Artículo SEO",
     open_links_new_tab: bool = True,
     omit_h1: bool = False,
     full_document: bool = False,
+    include_container: bool = True,
     language: str = "Español",
 ) -> str:
     """
@@ -105,8 +204,10 @@ def markdown_to_cms_html(
     Parámetros:
     - open_links_new_tab: agrega target="_blank" rel="noopener noreferrer" en enlaces externos.
     - omit_h1: elimina el primer <h1>...</h1> si el CMS ya gestiona el título H1 por separado.
-    - full_document: si es True, envuelve el contenido en <!DOCTYPE html> con estilos CSS base;
-      si es False (por defecto), entrega únicamente las etiquetas semánticas limpias del cuerpo.
+    - include_container: envuelve el artículo en un contenedor centrado con márgenes laterales
+      responsivos (max-width: 980px; margin: 0 auto; padding lateral) y formato de tablas/citas,
+      evitando que el texto quede pegado a los bordes de la pantalla en CMS de ancho completo.
+    - full_document: si es True, envuelve el contenido en <!DOCTYPE html> autónomo.
     """
     normalized = normalize_markdown_for_html(markdown_text)
     if not normalized:
@@ -130,15 +231,27 @@ def markdown_to_cms_html(
     if open_links_new_tab:
         body_html = _add_external_link_attrs(body_html)
 
-    # Mejorar legibilidad del código HTML separando bloques principales con salto limpio
+    # Mejorar legibilidad separando bloques principales con salto limpio
     body_html = re.sub(
         r"(</(?:h1|h2|h3|p|ul|ol|table|blockquote)>)\n(<(?:h1|h2|h3|table|blockquote)\b)",
         r"\1\n\n\2",
         body_html,
     )
 
+    if include_container:
+        styled_inner = _apply_cms_editorial_styles(body_html)
+        wrapped_body = (
+            '<div class="container aci-article-container" style="display: block; width: 92%; '
+            'max-width: 980px; margin: 0 auto; padding: 32px 24px 56px 24px; '
+            'box-sizing: border-box;">\n'
+            f"{styled_inner}\n"
+            "</div>"
+        )
+    else:
+        wrapped_body = body_html
+
     if not full_document:
-        return body_html
+        return wrapped_body
 
     lang_code = LANG_ISO_MAP.get(language, "es")
     escaped_title = html.escape(title or "Artículo SEO")
@@ -152,48 +265,18 @@ def markdown_to_cms_html(
   <style>
     body {{
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      line-height: 1.65;
+      line-height: 1.7;
       color: #1f2937;
-      max-width: 860px;
-      margin: 2rem auto;
-      padding: 0 1.25rem;
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
     }}
-    h1 {{ font-size: 2rem; line-height: 1.25; margin-bottom: 1rem; color: #111827; }}
-    h2 {{ font-size: 1.5rem; margin-top: 2rem; margin-bottom: 0.75rem; color: #111827; }}
-    h3 {{ font-size: 1.2rem; margin-top: 1.5rem; margin-bottom: 0.5rem; color: #1f2937; }}
-    p, ul, ol {{ margin-bottom: 1rem; }}
-    li {{ margin-bottom: 0.4rem; }}
     a {{ color: #1a73e8; text-decoration: underline; }}
-    blockquote {{
-      border-left: 4px solid #1a73e8;
-      background: #f8fafc;
-      margin: 1.25rem 0;
-      padding: 0.75rem 1rem;
-      color: #334155;
-    }}
-    table {{
-      width: 100%;
-      border-collapse: collapse;
-      margin: 1.5rem 0;
-      font-size: 0.95rem;
-    }}
-    th, td {{
-      border: 1px solid #cbd5e1;
-      padding: 0.65rem 0.85rem;
-      text-align: left;
-    }}
-    th {{
-      background-color: #f1f5f9;
-      font-weight: 600;
-    }}
-    tr:nth-child(even) td {{
-      background-color: #f8fafc;
-    }}
   </style>
 </head>
 <body>
 <article>
-{body_html}
+{wrapped_body if include_container else _apply_cms_editorial_styles(body_html)}
 </article>
 </body>
 </html>"""

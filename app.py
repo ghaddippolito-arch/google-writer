@@ -618,13 +618,20 @@ if st.session_state.article_data:
 
     with tab_html:
         st.caption(
-            "Código HTML5 semántico y limpio (encabezados, párrafos, tablas, listas y enlaces), "
-            "listo para copiar y pegar directamente en tu CMS (WordPress, Ghost, Webflow, Drupal, etc.) o editor de código."
+            "Código HTML5 semántico con contenedor centrado y márgenes laterales responsivos, "
+            "listo para copiar y pegar directamente en tu CMS o procesador de código sin quedar pegado a los bordes."
         )
-        opt_c1, opt_c2, opt_c3 = st.columns(3)
+        opt_c0, opt_c1, opt_c2, opt_c3 = st.columns(4)
+        with opt_c0:
+            html_container = st.checkbox(
+                "Contenedor con márgenes laterales",
+                value=True,
+                key="html_opt_container",
+                help="Centra el artículo (máx. 980px) con márgenes a izquierda y derecha y tablas adaptables, respetando la fuente y colores de tu CMS."
+            )
         with opt_c1:
             html_new_tab = st.checkbox(
-                'Abrir enlaces en nueva pestaña (target="_blank")',
+                'Enlaces con target="_blank"',
                 value=True,
                 key="html_opt_new_tab",
                 help="Añade target='_blank' rel='noopener noreferrer' a los enlaces externos."
@@ -638,10 +645,10 @@ if st.session_state.article_data:
             )
         with opt_c3:
             html_full_doc = st.checkbox(
-                "Documento HTML completo (<!DOCTYPE html> + CSS)",
+                "Documento <!DOCTYPE html>",
                 value=False,
                 key="html_opt_full_doc",
-                help="Desactivado por defecto para pegar limpio en cualquier CMS. Actívalo si deseas una página .html autónoma."
+                help="Desactivado por defecto para pegar dentro de tu CMS. Actívalo solo si necesitas una página .html completa e independiente."
             )
 
         html_output = markdown_to_cms_html(
@@ -650,6 +657,7 @@ if st.session_state.article_data:
             open_links_new_tab=html_new_tab,
             omit_h1=html_omit_h1,
             full_document=html_full_doc,
+            include_container=html_container,
             language=language
         )
 
