@@ -678,7 +678,7 @@ if st.session_state.article_data:
         )
         data["meta_description"] = current_meta_desc
         md_chars = len(current_meta_desc)
-        md_px = estimate_serp_pixels(current_meta_desc, font_size_px=14)
+        md_px = estimate_serp_pixels(current_meta_desc, font_size_px=13)
         if 115 <= md_chars <= MAX_META_DESC_CHARS and md_px <= MAX_META_DESC_PX:
             md_badge = "✅ Óptimo SEO/GEO + CTA"
             md_color = "#22c55e"

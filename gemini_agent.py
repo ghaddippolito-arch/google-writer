@@ -183,7 +183,7 @@ def _fallback_clamp_meta_desc(candidate: str, article_text: str, language: str) 
     if (
         desc
         and len(desc) <= MAX_META_DESC_CHARS
-        and estimate_serp_pixels(desc, 14) <= MAX_META_DESC_PX
+        and estimate_serp_pixels( desc, 13) <= MAX_META_DESC_PX
     ):
         return desc
 
@@ -197,7 +197,7 @@ def _fallback_clamp_meta_desc(candidate: str, article_text: str, language: str) 
             continue
         candidate_base = f"{base} {s_clean}".strip()
         full_try = f"{candidate_base} {cta}".strip()
-        if len(full_try) <= MAX_META_DESC_CHARS and estimate_serp_pixels(full_try, 14) <= MAX_META_DESC_PX:
+        if len(full_try) <= MAX_META_DESC_CHARS and estimate_serp_pixels(full_try, 13) <= MAX_META_DESC_PX:
             base = candidate_base
         else:
             break
@@ -208,7 +208,7 @@ def _fallback_clamp_meta_desc(candidate: str, article_text: str, language: str) 
         for w in words:
             nxt = f"{acc} {w}".strip()
             full_try = f"{nxt.rstrip('.,;:- ')}. {cta}"
-            if len(nxt) <= max_body_chars and len(full_try) <= MAX_META_DESC_CHARS and estimate_serp_pixels(full_try, 14) <= MAX_META_DESC_PX:
+            if len(nxt) <= max_body_chars and len(full_try) <= MAX_META_DESC_CHARS and estimate_serp_pixels(full_try, 13) <= MAX_META_DESC_PX:
                 acc = nxt
             else:
                 break
@@ -245,7 +245,7 @@ def ensure_optimal_seo_metadata(
     desc_ok = (
         bool(meta_desc)
         and MIN_META_DESC_CHARS <= len(meta_desc) <= MAX_META_DESC_CHARS
-        and estimate_serp_pixels(meta_desc, 14) <= MAX_META_DESC_PX
+        and estimate_serp_pixels(meta_desc, 13) <= MAX_META_DESC_PX
     )
 
     if title_ok and desc_ok:
