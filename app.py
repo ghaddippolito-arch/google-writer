@@ -5,8 +5,12 @@ y los exporta directamente a tu cuenta de Google Docs.
 """
 
 import os
+import re
+import json
+import inspect
 from datetime import datetime
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
 # Cargar variables de entorno locales si existen
@@ -20,6 +24,7 @@ from config import (
     GOOGLE_SCOPES
 )
 from gemini_agent import generate_seo_article
+from html_exporter import markdown_to_cms_html
 from google_docs_exporter import (
     get_stored_credentials,
     authenticate_google_oauth,
@@ -589,12 +594,15 @@ if st.session_state.article_data:
         st.metric(label="🤖 Modelo Utilizado", value=data.get("model_used", gemini_model))
 
     # Pestañas de visualización
-    tab_preview, tab_markdown, tab_sources, tab_images = st.tabs([
+    tab_preview, tab_markdown, tab_html, tab_sources, tab_images = st.tabs([
         "📖 Vista Previa del Artículo",
         "📋 Markdown Puro",
+        "💻 Código HTML",
         "🌐 Fuentes y Búsqueda",
         "🖼️ Pack de Imágenes (3)"
     ])
+
+    safe_file_slug = re.sub(r'[<>:"/\\|?*]+', "", data.get("title", "articulo_seo")).strip().replace(" ", "_") or "articulo_seo"
 
     with tab_preview:
         st.markdown(data["text"])
@@ -604,9 +612,120 @@ if st.session_state.article_data:
         st.download_button(
             label="💾 Descargar como archivo .md",
             data=data["text"],
-            file_name=f"{data.get('title', 'articulo_seo').replace(' ', '_')}.md",
+            file_name=f"{safe_file_slug}.md",
             mime="text/markdown"
         )
+
+    with tab_html:
+        st.caption(
+            "Código HTML5 semántico y limpio (encabezados, párrafos, tablas, listas y enlaces), "
+            "listo para copiar y pegar directamente en tu CMS (WordPress, Ghost, Webflow, Drupal, etc.) o editor de código."
+        )
+        opt_c1, opt_c2, opt_c3 = st.columns(3)
+        with opt_c1:
+            html_new_tab = st.checkbox(
+                'Abrir enlaces en nueva pestaña (target="_blank")',
+                value=True,
+                key="html_opt_new_tab",
+                help="Añade target='_blank' rel='noopener noreferrer' a los enlaces externos."
+            )
+        with opt_c2:
+            html_omit_h1 = st.checkbox(
+                "Omitir etiqueta <h1> inicial",
+                value=False,
+                key="html_opt_omit_h1",
+                help="Útil si tu CMS ya genera el <h1> desde el campo de título superior."
+            )
+        with opt_c3:
+            html_full_doc = st.checkbox(
+                "Documento HTML completo (<!DOCTYPE html> + CSS)",
+                value=False,
+                key="html_opt_full_doc",
+                help="Desactivado por defecto para pegar limpio en cualquier CMS. Actívalo si deseas una página .html autónoma."
+            )
+
+        html_output = markdown_to_cms_html(
+            markdown_text=data["text"],
+            title=data.get("title", "Artículo SEO"),
+            open_links_new_tab=html_new_tab,
+            omit_h1=html_omit_h1,
+            full_document=html_full_doc,
+            language=language
+        )
+
+        btn_c1, btn_c2 = st.columns([1, 1])
+        with btn_c1:
+            js_payload = json.dumps(html_output).replace("</", "<\\/")
+            components.html(
+                f"""
+                <div style="margin:0;padding:0;">
+                  <button id="copy-html-btn" style="
+                    width:100%;
+                    height:38px;
+                    background-color:#1a73e8;
+                    color:#ffffff;
+                    border:none;
+                    border-radius:8px;
+                    font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+                    font-size:14px;
+                    font-weight:600;
+                    cursor:pointer;
+                    transition:background-color 0.15s ease;
+                  ">📋 Copiar código HTML al portapapeles</button>
+                </div>
+                <script>
+                  const btn = document.getElementById('copy-html-btn');
+                  const htmlText = {js_payload};
+                  function showCopied() {{
+                    btn.textContent = '✅ ¡Código HTML copiado al portapapeles!';
+                    btn.style.backgroundColor = '#188038';
+                    setTimeout(() => {{
+                      btn.textContent = '📋 Copiar código HTML al portapapeles';
+                      btn.style.backgroundColor = '#1a73e8';
+                    }}, 2400);
+                  }}
+                  btn.addEventListener('click', async () => {{
+                    try {{
+                      if (navigator.clipboard && navigator.clipboard.writeText) {{
+                        await navigator.clipboard.writeText(htmlText);
+                        showCopied();
+                        return;
+                      }}
+                    }} catch (err) {{}}
+                    const ta = document.createElement('textarea');
+                    ta.value = htmlText;
+                    ta.style.position = 'fixed';
+                    ta.style.left = '-9999px';
+                    document.body.appendChild(ta);
+                    ta.focus();
+                    ta.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(ta);
+                    showCopied();
+                  }});
+                </script>
+                """,
+                height=44,
+            )
+        with btn_c2:
+            st.download_button(
+                label="💾 Descargar como archivo .html",
+                data=html_output,
+                file_name=f"{safe_file_slug}.html",
+                mime="text/html",
+                use_container_width=True
+            )
+
+        _code_params = inspect.signature(st.code).parameters
+        _code_kwargs = {"language": "html"}
+        if "wrap_lines" in _code_params:
+            _code_kwargs["wrap_lines"] = True
+        if "height" in _code_params:
+            _code_kwargs["height"] = 500
+        st.code(html_output, **_code_kwargs)
+
+        with st.expander("📝 Ver código HTML en cuadro de texto plano"):
+            st.text_area("Contenido HTML:", value=html_output, height=350, key="html_plain_textarea")
 
     with tab_sources:
         sources = data.get("sources", [])

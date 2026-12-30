@@ -380,9 +380,12 @@ def markdown_to_html_document(title: str, markdown_text: str) -> str:
     Convierte el texto Markdown en un documento HTML limpio y semántico con estilos
     para que Google Docs lo interprete fielmente (H1, H2, H3, párrafos, listas, enlaces y tablas).
     """
+    from html_exporter import normalize_markdown_for_html
+
+    normalized_md = normalize_markdown_for_html(markdown_text)
     body_html = markdown.markdown(
-        markdown_text,
-        extensions=["extra", "nl2br", "tables", "sane_lists"]
+        normalized_md,
+        extensions=["extra", "tables", "sane_lists"]
     )
 
     full_html = f"""<!DOCTYPE html>

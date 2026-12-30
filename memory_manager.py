@@ -413,7 +413,7 @@ def render_memory_view() -> None:
                 st.markdown("<br>", unsafe_allow_html=True)
 
                 # Botones de acción
-                b1, b2, b3, b4 = st.columns([2.5, 2, 2, 1])
+                b1, b2, b3, b4, b5 = st.columns([2.3, 1.8, 1.5, 1.5, 1])
                 with b1:
                     if has_doc:
                         st.markdown(
@@ -494,7 +494,7 @@ def render_memory_view() -> None:
                 with b3:
                     clean_fname = "".join(c for c in art.get("title", "articulo") if c.isalnum() or c in (" ", "_", "-")).rstrip().replace(" ", "_")
                     st.download_button(
-                        label="💾 Descargar Markdown (.md)",
+                        label="💾 Markdown (.md)",
                         data=art.get("markdown_text", ""),
                         file_name=f"{clean_fname}.md",
                         mime="text/markdown",
@@ -503,6 +503,22 @@ def render_memory_view() -> None:
                     )
 
                 with b4:
+                    from html_exporter import markdown_to_cms_html
+                    art_html = markdown_to_cms_html(
+                        markdown_text=art.get("markdown_text", ""),
+                        title=art.get("title", "Artículo SEO"),
+                        language=art.get("language", "Español")
+                    )
+                    st.download_button(
+                        label="💻 HTML (.html)",
+                        data=art_html,
+                        file_name=f"{clean_fname}.html",
+                        mime="text/html",
+                        key=f"dl_html_{art_id}",
+                        use_container_width=True
+                    )
+
+                with b5:
                     if st.button("🗑️ Eliminar", key=f"del_art_{art_id}", use_container_width=True):
                         delete_article_from_memory(art_id)
                         st.success("Artículo eliminado.")

@@ -1,16 +1,114 @@
 """
 Módulo para interactuar con la API de Gemini utilizando google-genai SDK y búsqueda web en tiempo real.
 Soporta modelos activos (gemini-3.1-flash-lite, gemini-3-flash-preview, gemini-3.5-flash, gemini-3.8-flash)
-con búsqueda web en vivo en tiempo real (vía ddgs y Google Search Grounding), anclaje temporal obligatorio al año actual (2026),
-y extracción rigurosa de fuentes oficiales y citas markdown funcionales.
+con búsqueda web en vivo en tiempo real (vía ddgs y Google Search Grounding), precisión de calendario y fechas,
+citas E-E-A-T naturales integradas para SEO/GEO y limpieza estructural del Markdown resultante.
 """
 
 import os
 import re
-from datetime import datetime
-from typing import Dict, Any, List, Optional
+import calendar
+from datetime import datetime, date, timedelta
+from typing import Dict, Any, List, Optional, Tuple
 from google import genai
 from google.genai import types
+
+
+SPANISH_WEEKDAYS = [
+    "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"
+]
+SPANISH_WEEKDAYS_SHORT = [
+    "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"
+]
+SPANISH_MONTHS = [
+    "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
+]
+
+CALENDAR_KEYWORDS_RE = re.compile(
+    r"\b(feriados?|calendario|puentes?|no\s+laborables?|asuetos?|festivos?|"
+    r"fines\s+de\s+semana\s+largos?|semana\s+santa|carnaval|fechas\s+especiales|"
+    r"holidays?|calendar)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_target_year(thematic: str, default_year: int) -> int:
+    """
+    Detecta si la temática especifica un año objetivo explícito (ej. 2027).
+    Si no se menciona ninguno, retorna el año actual por defecto.
+    """
+    matches = re.findall(r"\b(202[5-9]|203[0-5])\b", thematic or "")
+    if matches:
+        # Priorizar el año futuro o específico mencionado en la temática
+        years = [int(y) for y in matches]
+        for y in years:
+            if y != default_year:
+                return y
+        return years[0]
+    return default_year
+
+
+def compute_easter_sunday(year: int) -> date:
+    """
+    Calcula la fecha exacta del Domingo de Pascua en el calendario gregoriano
+    mediante el algoritmo astronómico de Meeus/Jones/Butcher.
+    """
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def build_calendar_reference(year: int) -> str:
+    """
+    Construye una referencia exacta del calendario gregoriano para el año indicado
+    (incluyendo fechas móviles exactas de Carnaval y Semana Santa y el día de la semana
+    exacto de cada fecha del año) para evitar errores de cálculo de días en el modelo.
+    """
+    easter = compute_easter_sunday(year)
+    carnival_mon = easter - timedelta(days=48)
+    carnival_tue = easter - timedelta(days=47)
+    holy_thu = easter - timedelta(days=3)
+    good_fri = easter - timedelta(days=2)
+
+    def fmt_date(d: date) -> str:
+        wd = SPANISH_WEEKDAYS[d.weekday()]
+        m_name = SPANISH_MONTHS[d.month - 1].lower()
+        return f"{wd} {d.day} de {m_name} de {d.year}"
+
+    lines = [
+        f"### 📅 REFERENCIA EXACTA DEL CALENDARIO GREGORIANO {year} (VERIFICADA MATEMÁTICAMENTE):",
+        "Usa estrictamente estos días de la semana exactos para cada fecha; NO adivines días de la semana:",
+        f"- **Lunes de Carnaval {year}:** {fmt_date(carnival_mon)}",
+        f"- **Martes de Carnaval {year}:** {fmt_date(carnival_tue)}",
+        f"- **Jueves Santo {year}:** {fmt_date(holy_thu)}",
+        f"- **Viernes Santo {year}:** {fmt_date(good_fri)}",
+        f"- **Domingo de Pascua {year}:** {fmt_date(easter)}",
+        f"\n**Mapa completo de días de la semana en {year}:**",
+    ]
+
+    for month_idx in range(1, 13):
+        _, num_days = calendar.monthrange(year, month_idx)
+        month_name = SPANISH_MONTHS[month_idx - 1]
+        day_entries = []
+        for day_num in range(1, num_days + 1):
+            wd_short = SPANISH_WEEKDAYS_SHORT[date(year, month_idx, day_num).weekday()]
+            day_entries.append(f"{day_num}:{wd_short}")
+        lines.append(f"- **{month_name} {year}:** " + " ".join(day_entries))
+
+    return "\n".join(lines)
 
 
 def fetch_live_web_sources(
@@ -18,21 +116,71 @@ def fetch_live_web_sources(
     subcategory: str,
     country: str,
     year: int
-) -> tuple[List[Dict[str, str]], List[str]]:
+) -> Tuple[List[Dict[str, str]], List[str]]:
     """
-    Realiza búsquedas web en vivo para obtener fuentes reales, vigentes y oficiales del año actual.
+    Realiza búsquedas web en vivo adaptadas a la intención real y al año objetivo de la temática.
     Retorna una lista de fuentes con título, url y snippet, junto con las consultas ejecutadas.
     """
-    # Limpiar temática para generar consultas concisas y de alta precisión
-    clean_words = re.sub(r'[^\w\s]', ' ', thematic).split()
-    core_thematic = " ".join(clean_words[:6]) if len(clean_words) > 6 else thematic.strip()
+    target_year = extract_target_year(thematic, year)
+    is_calendar_topic = bool(
+        CALENDAR_KEYWORDS_RE.search(thematic or "")
+        or CALENDAR_KEYWORDS_RE.search(subcategory or "")
+    )
 
-    queries = [
-        f"{core_thematic} {country} {year}",
-        f"{core_thematic} requisitos {year}",
-        f"{core_thematic} {subcategory} {year}"
-    ]
-    
+    STOPWORDS = {
+        "de", "del", "la", "las", "el", "los", "en", "con", "todos", "todas",
+        "todo", "toda", "para", "por", "un", "una", "unos", "unas", "y", "e",
+        "o", "u", "que", "como", "sobre", "guia", "guía", "the", "and", "for", "with"
+    }
+    raw_words = re.sub(r"[^\w\sáéíóúÁÉÍÓÚñÑüÜ]", " ", thematic).split()
+    kw_words = [w for w in raw_words if w.lower() not in STOPWORDS]
+    if not kw_words:
+        kw_words = raw_words
+
+    concise_thematic = " ".join(kw_words[:7])
+    core_thematic = " ".join(kw_words[:5])
+
+    country_clean = "" if not country or "Global" in country else country.strip()
+    country_in_concise = bool(country_clean and country_clean.lower() in concise_thematic.lower())
+    country_in_core = bool(country_clean and country_clean.lower() in core_thematic.lower())
+    year_in_concise = str(target_year) in concise_thematic
+    year_in_core = str(target_year) in core_thematic
+
+    raw_queries: List[str] = []
+    if is_calendar_topic:
+        q1_parts = [
+            concise_thematic,
+            "" if country_in_concise else country_clean,
+            "" if year_in_concise else str(target_year),
+        ]
+        raw_queries.append(" ".join(p for p in q1_parts if p))
+
+        target_country = country_clean or ""
+        raw_queries.append(
+            f"feriados {target_country} {target_year} calendario oficial inamovibles trasladables".strip()
+        )
+        raw_queries.append(
+            f"fines de semana largos feriados puente {target_country} {target_year}".strip()
+        )
+    else:
+        q1 = " ".join(
+            p for p in [concise_thematic, "" if country_in_concise else country_clean, "" if year_in_concise else str(target_year)] if p
+        )
+        q2 = " ".join(
+            p for p in [core_thematic, subcategory, "" if country_in_core else country_clean, "" if year_in_core else str(target_year)] if p
+        )
+        q3 = " ".join(
+            p for p in [core_thematic, "oficial", "" if country_in_core else country_clean, "" if year_in_core else str(target_year)] if p
+        )
+        raw_queries.extend([q1, q2, q3])
+
+    # Deduplicar consultas limpiando espacios múltiples
+    queries: List[str] = []
+    for rq in raw_queries:
+        norm_q = re.sub(r"\s+", " ", rq).strip()
+        if norm_q and norm_q not in queries:
+            queries.append(norm_q)
+
     sources: List[Dict[str, str]] = []
     executed_queries: List[str] = []
     seen_urls = set()
@@ -43,19 +191,18 @@ def fetch_live_web_sources(
         for q in queries:
             try:
                 executed_queries.append(q)
-                results = list(ddgs.text(q, max_results=4))
+                results = list(ddgs.text(q, max_results=5))
                 for item in results:
                     url = item.get("href") or item.get("url")
                     title = item.get("title") or "Fuente oficial"
                     body = item.get("body") or item.get("snippet") or ""
                     if url and url.startswith("http") and url not in seen_urls:
-                        # Excluir urls genéricas o de buscadores
                         if not any(banned in url for banned in ["duckduckgo.com", "google.com/search", "bing.com"]):
                             seen_urls.add(url)
                             sources.append({
                                 "title": title.strip(),
                                 "url": url.strip(),
-                                "snippet": body.strip()[:260]
+                                "snippet": body.strip()[:420]
                             })
             except Exception as e_query:
                 print(f"[SEARCH] Consulta '{q}' omitida: {e_query}", flush=True)
@@ -64,6 +211,150 @@ def fetch_live_web_sources(
         print(f"[SEARCH] Error al inicializar búsqueda en vivo: {e_ddg}", flush=True)
 
     return sources, executed_queries
+
+
+def normalize_markdown_structure(markdown_text: str) -> str:
+    """
+    Normaliza saltos de línea alrededor de encabezados, listas y tablas Markdown
+    para que tanto Streamlit como la conversión HTML y Google Docs rendericen
+    todas las tablas, listas y bloques sin romper párrafos.
+    """
+    if not markdown_text:
+        return ""
+
+    text = markdown_text.strip()
+
+    # Eliminar bloques de código envolventes ```markdown ... ``` si el modelo los incluyó por error
+    fence_match = re.match(r"^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: List[str] = []
+
+    def is_table_line(s: str) -> bool:
+        st_line = s.strip()
+        return st_line.startswith("|") and st_line.count("|") >= 2
+
+    def is_list_line(s: str) -> bool:
+        return bool(re.match(r"^\s*(?:[-*+]\s+|\d+\.\s+)", s))
+
+    def is_heading_line(s: str) -> bool:
+        return bool(re.match(r"^#{1,6}\s+", s.strip()))
+
+    def is_blockquote_line(s: str) -> bool:
+        return s.strip().startswith(">")
+
+    for i, line in enumerate(lines):
+        prev = out[-1] if out else ""
+        prev_nonempty = prev.strip() != ""
+
+        if prev_nonempty:
+            # Asegurar línea en blanco antes de encabezados
+            if is_heading_line(line):
+                out.append("")
+            # Asegurar línea en blanco antes del inicio de una tabla Markdown
+            elif is_table_line(line) and not is_table_line(prev):
+                out.append("")
+            # Asegurar línea en blanco después del final de una tabla Markdown
+            elif not is_table_line(line) and line.strip() != "" and is_table_line(prev):
+                out.append("")
+            # Asegurar línea en blanco antes del inicio de una lista
+            elif is_list_line(line) and not is_list_line(prev) and not is_heading_line(prev):
+                out.append("")
+            # Asegurar línea en blanco antes de un blockquote
+            elif is_blockquote_line(line) and not is_blockquote_line(prev):
+                out.append("")
+
+        out.append(line)
+
+    cleaned = "\n".join(out)
+    # Colapsar 3 o más saltos de línea consecutivos a máximo 2
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def clean_generated_markdown(markdown_text: str) -> str:
+    """
+    Aplica salvaguardas editoriales sobre el Markdown generado:
+    1. Elimina prefijos explícitos tipo 'Sección 1:', 'Parte 2:', 'Capítulo 1:' en encabezados.
+    2. Elimina cualquier bloque o sección explícita de 'Fuentes consultadas' / 'Bibliografía'.
+    3. Elimina subtítulos de cierre genéricos como 'Conclusión y Recomendaciones Finales'.
+    4. Normaliza el espaciado de tablas, listas y encabezados.
+    """
+    if not markdown_text:
+        return ""
+
+    text = normalize_markdown_structure(markdown_text)
+    lines = text.split("\n")
+    filtered_lines: List[str] = []
+
+    section_prefix_re = re.compile(
+        r"^(#{1,6}\s+)(?:Secci[oó]n|Parte|Bloque|Cap[ií]tulo|Apartado)\s*\d+(?:\.\d+)?\s*[:\.\-–—]\s*(.+)$",
+        re.IGNORECASE,
+    )
+    sources_heading_re = re.compile(
+        r"^#{1,6}\s*(?:🌐\s*|🔗\s*|📚\s*)?(?:Fuentes(?:\s+y\s+enlaces)?(?:\s+oficiales)?(?:\s+consultad[oa]s)?|"
+        r"Referencias(?:\s+oficiales|\s+bibliogr[aá]ficas)?|Bibliograf[ií]a|Enlaces\s+oficiales\s+consultados)"
+        r"(?:\s*\(\d{4}\))?\s*:?\s*$",
+        re.IGNORECASE,
+    )
+    conclusion_heading_re = re.compile(
+        r"^#{1,6}\s*(?:Conclusi[oó]n(?:\s+y\s+recomendaciones(?:\s+finales)?)?|"
+        r"Recomendaciones\s+finales|Reflexi[oó]n\s+final|Palabras\s+finales|En\s+conclusi[oó]n|"
+        r"Cierre\s+y\s+recomendaciones)\s*:?\s*$",
+        re.IGNORECASE,
+    )
+    explicit_sources_para_re = re.compile(
+        r"^(?:\*\*)?(?:Fuentes(?:\s+consultadas|\s+oficiales)?|Referencias)(?:\*\*)?\s*:\s+",
+        re.IGNORECASE,
+    )
+
+    skipping_block = False
+    skip_level = 0
+
+    for line in lines:
+        stripped = line.strip()
+        heading_match = re.match(r"^(#{1,6})\s+", stripped)
+
+        if skipping_block:
+            if heading_match:
+                curr_level = len(heading_match.group(1))
+                if curr_level <= skip_level:
+                    skipping_block = False
+                else:
+                    continue
+            else:
+                continue
+
+        # 1. Omitir sección explícita de Fuentes si el modelo la generó
+        if sources_heading_re.match(stripped):
+            skipping_block = True
+            skip_level = len(heading_match.group(1)) if heading_match else 2
+            continue
+
+        # 2. Omitir sección/subtítulo de Conclusión y Recomendaciones Finales
+        if conclusion_heading_re.match(stripped):
+            skipping_block = True
+            skip_level = len(heading_match.group(1)) if heading_match else 2
+            continue
+
+        # 3. Omitir párrafo suelto de "Fuentes consultadas: ..."
+        if explicit_sources_para_re.match(stripped):
+            continue
+
+        # 4. Limpiar prefijo "Sección X:" de cualquier encabezado conservando el subtítulo real
+        sec_m = section_prefix_re.match(stripped)
+        if sec_m:
+            hashes, rest = sec_m.group(1), sec_m.group(2).strip()
+            if rest:
+                rest = rest[0].upper() + rest[1:]
+                filtered_lines.append(f"{hashes}{rest}")
+                continue
+
+        filtered_lines.append(line)
+
+    return normalize_markdown_structure("\n".join(filtered_lines))
 
 
 def build_prompt(
@@ -76,57 +367,150 @@ def build_prompt(
     current_year: Optional[int] = None
 ) -> str:
     """
-    Construye un prompt exhaustivo diseñado para generar artículos de +1500 palabras
-    siguiendo estrictamente las directrices del 'Helpful Content System' y E-E-A-T de Google,
-    con anclaje temporal obligatorio en el año actual (2026) y uso de fuentes reales.
+    Construye un prompt editorial avanzado para generar artículos de +1500 palabras
+    siguiendo Google Helpful Content, E-E-A-T, SEO y GEO (Generative Engine Optimization).
     """
     if current_year is None:
         current_year = datetime.now().year
 
-    # Construir el bloque de fuentes investigadas
+    target_year = extract_target_year(thematic, current_year)
+    is_calendar_topic = bool(
+        CALENDAR_KEYWORDS_RE.search(thematic or "")
+        or CALENDAR_KEYWORDS_RE.search(subcategory or "")
+    )
+    is_assistance_topic = (
+        "asistencia" in (category or "").lower()
+        or "assist card" in (subcategory or "").lower()
+        or "salud" in (subcategory or "").lower()
+        or "asistencia" in (thematic or "").lower()
+    )
+
+    # Bloque de referencia matemática del calendario si el artículo involucra fechas/feriados/calendario
+    calendar_block = ""
+    if is_calendar_topic:
+        calendar_block = "\n---\n\n" + build_calendar_reference(target_year) + "\n"
+
+    # Bloque de fuentes web verificadas
     sources_context = ""
     if live_sources and len(live_sources) > 0:
-        sources_context = f"### INVESTIGACIÓN WEB EN TIEMPO REAL (DATOS Y FUENTES VIGENTES {current_year}):\n"
-        for idx, s in enumerate(live_sources[:8], 1):
-            sources_context += f"{idx}. **{s['title']}**\n   - Enlace: {s['url']}\n   - Datos extraídos: {s.get('snippet', '')}\n"
-        sources_context += (
-            f"\nINSTRUCCIÓN DE USO DE FUENTES:\n"
-            f"- DEBES incorporar estos datos y enlaces reales en el cuerpo del texto mediante enlaces markdown `[Texto](URL)`.\n"
-            f"- Cita específicamente las páginas oficiales gubernamentales, embajadas, entidades de visados y sitios oficiales de turismo.\n"
-        )
+        sources_context = f"### 🔍 DATOS Y FUENTES OFICIALES VERIFICADAS EN TIEMPO REAL ({target_year}):\n"
+        for idx, s in enumerate(live_sources[:10], 1):
+            sources_context += (
+                f"{idx}. **{s['title']}**\n"
+                f"   - URL verificada: {s['url']}\n"
+                f"   - Extracto: {s.get('snippet', '')}\n"
+            )
     else:
         sources_context = (
-            f"### REQUISITO DE ENLACES Y FUENTES OFICIALES:\n"
-            f"Debes incluir enlaces reales en formato markdown `[Texto](URL)` a portales oficiales de embajadas, "
-            f"ministerios de relaciones exteriores, portales oficiales de turismo del destino, aerolíneas y asistencia al viajero (como Assist Card si aplica a la temática)."
+            "### 🔍 FUENTES OFICIALES A UTILIZAR:\n"
+            "Utiliza portales gubernamentales oficiales (.gob / .gov), textos de leyes vigentes, "
+            "ministerios de turismo o interior, organismos migratorios y entidades oficiales reconocidas."
         )
 
-    return f"""
-Actúa como un redactor sénior de contenido de viajes, especialista en SEO editorial y estratega de contenido con más de 12 años de experiencia.
-Tu misión es redactar un artículo SEO exhaustivo, profundo, rigurosamente actualizado y de MÁS DE 1500 PALABRAS (extensión mínima obligatoria: 1500 palabras).
+    # Instrucciones específicas de tablas y exhaustividad según intención
+    is_argentina = "argentina" in (country or "").lower() or "argentina" in (thematic or "").lower()
+    argentina_checklist = (
+        f"\n   - **LISTA DE CONTROL OBLIGATORIA PARA ARGENTINA ({target_year} - Ley 27.399 y Decreto 614/2025):** "
+        f"La tabla cronológica principal DEBE incluir sin excepción cada una de estas fechas verificando su día exacto en el mapa {target_year}: "
+        f"1 de enero (Año Nuevo - inamovible), Lunes y Martes de Carnaval (inamovibles), "
+        f"24 de marzo (Día Nacional de la Memoria por la Verdad y la Justicia - inamovible), "
+        f"Jueves Santo (día no laborable) y Viernes Santo (inamovible), "
+        f"2 de abril (Día del Veterano y de los Caídos en la Guerra de Malvinas - inamovible), "
+        f"24 de abril (Día de Acción por la Tolerancia y el Respeto entre los Pueblos - día no laborable), "
+        f"1 de mayo (Día del Trabajador - inamovible), "
+        f"25 de mayo (Día de la Revolución de Mayo - inamovible), "
+        f"17 de junio (Paso a la Inmortalidad del Gral. Martín Miguel de Güemes - trasladable: martes/miércoles pasa al lunes anterior; jueves/viernes pasa al lunes siguiente), "
+        f"20 de junio (Paso a la Inmortalidad del Gral. Manuel Belgrano - inamovible), "
+        f"9 de julio (Día de la Independencia - inamovible), "
+        f"17 de agosto (Paso a la Inmortalidad del Gral. José de San Martín - trasladable), "
+        f"12 de octubre (Día del Respeto a la Diversidad Cultural - trasladable), "
+        f"20 de noviembre (Día de la Soberanía Nacional - trasladable; contemplando también el Decreto 614/2025 cuando cae en sábado o domingo), "
+        f"8 de diciembre (Inmaculada Concepción de María - inamovible) y "
+        f"25 de diciembre (Navidad - inamovible), además de explicar los días no laborables para las comunidades judía (Pésaj, Rosh Hashaná, Iom Kipur) e islámica, los asuetos administrativos habituales (24 y 31 de diciembre) y la facultad de Jefatura de Gabinete de fijar hasta 3 días con fines turísticos / puente en lunes o viernes."
+        if is_argentina
+        else ""
+    )
 
-### Parámetros del artículo:
-- **Temática principal:** {thematic}
+    if is_calendar_topic:
+        table_and_completeness_rules = f"""
+### 📊 REGLA CRÍTICA DE EXHAUSTIVIDAD Y TABLAS PARA CALENDARIOS / FERIADOS ({target_year}):
+1. **TABLA PRINCIPAL COMPLETA Y OBLIGATORIA:** Tu primera sección principal H2 DEBE incluir el **calendario completo de enero a diciembre de {target_year} en formato Tabla Markdown** (`| Fecha | Día de la semana | Conmemoración / Motivo | Categoría legal | Impacto / Fin de semana largo |`).
+2. **100% DE LOS FERIADOS DEL AÑO (PROHIBIDO OMITIR FECHAS):**
+   - Está **TERMINANTEMENTE PROHIBIDO** resumir dando solo 2 o 3 ejemplos. Debes listar **ABSOLUTAMENTE TODOS** los feriados nacionales de enero a diciembre de {target_year} correspondientes a {country if 'Global' not in country else 'la jurisdicción solicitada'}.
+   - Incluye todos los **feriados inamovibles**, todos los **feriados trasladables** (indicando con exactitud qué día caen originalmente en {target_year} y a qué fecha se trasladan según la ley vigente), los **feriados puente / con fines turísticos** (distinguiendo con rigor periodístico cuáles están confirmados por decreto y cuáles son los lunes/viernes candidatos legales cuando un inamovible cae martes o jueves), además de los **días no laborables** y **asuetos** solicitados.{argentina_checklist}
+3. **SEGUNDA TABLA MARKDOWN DE FINES DE SEMANA LARGOS:** Presenta en una segunda tabla Markdown específica **todos los fines de semana largos de 3 y 4 días de {target_year}**, indicando fechas exactas de inicio y fin, cantidad de días y motivo.
+4. **VERIFICACIÓN ESTRICTA DE DÍAS DE LA SEMANA:** Verifica cada fecha contra el bloque `REFERENCIA EXACTA DEL CALENDARIO GREGORIANO {target_year}` incluido en este prompt para que ningún día de la semana tenga errores.
+5. **ENFOQUE 100% PERTINENTE AL TEMA:** No rellenes el artículo con secciones irrelevantes (como trámites de visado, equipaje de aerolíneas o seguros médicos internacionales cuando el tema trata sobre el calendario nacional de feriados). Dedica cada sección H2 a desarrollar a fondo el calendario {target_year}, los traslados, días puente, diferencias laborales/salariales entre feriado nacional, día no laborable y asueto, planificación estratégica de escapadas en cada fin de semana largo y preguntas frecuentes específicas del calendario {target_year}.
+"""
+    else:
+        table_and_completeness_rules = f"""
+### 📊 REGLA DE EXHAUSTIVIDAD Y TABLAS MARKDOWN ESTRUCTURADAS:
+1. **CUMPLIMIENTO TOTAL DE LA PROMESA DEL TÍTULO:** Cubre de forma completa y exhaustiva todos los elementos solicitados en `"{thematic}"`, sin resumir listados a la mitad ni dejar puntos prometidos sin desarrollar.
+2. **TABLAS MARKDOWN DE ALTO VALOR:** Incluye al menos **una tabla Markdown completa, bien estructurada y con datos concretos reales** adaptada directamente a lo que pide la temática (por ejemplo: tabla de costos desglosados, tabla comparativa de requisitos, cronograma/itinerario día por día, comparativa de zonas de alojamiento o calendario climático mes a mes, según corresponda al tema). Nunca insertes tablas genéricas desconectadas de la búsqueda del lector.
+"""
+
+    brand_instruction = (
+        "- Si resulta útil al hablar de cobertura médica o imprevistos de salud, puedes enlazar de forma natural una sola vez a un servicio reconocido como Assist Card sin tono publicitario invasivo."
+        if is_assistance_topic
+        else "- NO fuerces menciones ni enlaces repetitivos a marcas comerciales o seguros de viaje si la temática central no lo requiere; prioriza siempre fuentes primarias, gubernamentales y oficiales."
+    )
+
+    temporal_focus = (
+        f"El año calendario actual es {current_year}, pero el usuario solicita información específica sobre **{target_year}**. "
+        f"Enfoca todo el artículo, los subtítulos y las tablas directamente en **{target_year}** sin repetir muletillas como 'Estamos en pleno {current_year}' ni agregar '(Contexto {current_year}-{target_year})' en los subtítulos."
+        if target_year != current_year
+        else f"Estamos en el año **{current_year}**. Todos los datos, normativas, precios y referencias temporales deben estar estrictamente actualizados a {current_year} (nunca trates 2024 o 2025 como tiempo presente)."
+    )
+
+    return f"""
+Actúa como un periodista y editor sénior especializado en viajes, turismo y estrategia SEO/GEO (Generative Engine Optimization) con más de 12 años de experiencia redactando para medios digitales líderes.
+Tu misión es escribir un artículo exhaustivo, riguroso, ameno y de **MÁS DE 1500 PALABRAS** (extensión mínima obligatoria: 1500 palabras reales de contenido útil, sin relleno).
+
+### Parámetros editoriales:
+- **Temática solicitada:** {thematic}
 - **Categoría:** {category}
 - **Subcategoría:** {subcategory}
-- **País de la audiencia objetivo:** {country}
-- **Idioma de redacción:** {language}
-- **Año actual:** {current_year}
+- **País / Audiencia objetivo:** {country}
+- **Idioma:** {language}
+- **Año objetivo del contenido:** {target_year}
 
 ---
 
-### 🚨 REGLA TEMPORAL CRÍTICA (AÑO VIGENTE: {current_year}):
-1. **ESTAMOS EN EL AÑO {current_year}:** Todo el artículo DEBE estar redactado estrictamente desde el presente del año {current_year}.
-2. **PROHIBIDO HABLAR DE 2024 O 2025 COMO PRESENTE:** NUNCA escribas frases como "en este 2024", "para este 2024/2025" o "el próximo 2024". El año 2024 y 2025 son años pasados. Si los mencionas, debe ser únicamente en tiempo pasado o antecedente histórico (ej: "hasta finales de 2024...").
-3. **DATOS VIGENTES:** Todas las normativas migratorias, visados, tasas turísticas, requisitos sanitarios, temporadas y costos deben estar actualizados a {current_year} y con proyección a {current_year + 1}.
+### 🕒 CONTEXTO TEMPORAL:
+- {temporal_focus}
+- Jamás menciones 2024 o 2025 como si fueran el año actual.
+
+{calendar_block}
+---
+
+{table_and_completeness_rules}
 
 ---
 
-### 🔗 REGLA OBLIGATORIA DE CITAS Y ENLACES REALES:
-1. **Citas markdown en el texto:** Cada vez que menciones una ley, requisito de visa, portal gubernamental, embajada, aerolínea, servicio relevante (por ejemplo Assist Card si aplica a la subcategoría de asistencia) o sitio oficial de turismo, DEBES enlazarlo usando la sintaxis markdown: `[Nombre Descriptivo de la Fuente](https://url-real.com)`.
-2. **Sección final obligatoria de fuentes:** Antes de la conclusión, debes incluir una sección con encabezado H2:
-   `## 🌐 Fuentes y Enlaces Oficiales Consultados ({current_year})`
-   Donde enlaces con viñetas al menos 3 a 5 portales oficiales y fuentes reales consultadas para verificar la información.
+### 🚫 REGLAS DE FORMATO Y ESTRUCTURA ESTRICTAS (LECTURA OBLIGATORIA):
+1. **PROHIBIDO NUMERAR O ETIQUETAR "SECCIONES" EN LOS SUBTÍTULOS:**
+   - **NUNCA** escribas encabezados que digan `"Sección 1: ..."`, `"Sección 2: ..."`, `"Parte 1: ..."`, `"Bloque 1: ..."` ni plantillas robóticas como `"Panorama General"`, `"Análisis Detallado"` o `"Tabla Comparativa"`.
+   - Divide el artículo con subtítulos `##` (H2) y `###` (H3) **100% naturales, periodísticos, descriptivos y atractivos**, orientados a cómo busca y lee una persona real (ejemplo correcto: `## Calendario completo de feriados nacionales {target_year} en {country}`, `## Diferencias legales entre feriado nacional y día no laborable`).
+2. **PROHIBIDO INCLUIR UN APARTADO O PÁRRAFO EXPLÍCITO DE FUENTES:**
+   - **NUNCA** agregues un subtítulo, bloque, lista ni párrafo final de `"Fuentes"`, `"Fuentes y enlaces oficiales consultados"`, `"Referencias"` o `"Bibliografía"`. Las fuentes jamás deben listarse por separado en el texto.
+3. **PROHIBIDO INCLUIR SUBTÍTULO DE CONCLUSIÓN:**
+   - **NUNCA** escribas un subtítulo `"Conclusión"`, `"Conclusión y Recomendaciones Finales"`, `"Recomendaciones Finales"`, `"Reflexión final"` ni `"Palabras finales"`.
+   - Cierra el artículo directamente con tu última sección temática de valor (por ejemplo, la sección final de preguntas frecuentes bien respondidas sobre el tema).
+
+---
+
+### 🔗 REGLA E-E-A-T DE CITAS E HIPERVÍNCULOS NATURALES (SEO & GEO):
+Debes respaldar los datos oficiales, leyes, calendarios gubernamentales, organismos públicos y cifras relevantes mediante enlaces Markdown `[texto ancla](https://url-real)` integrados con absoluta naturalidad dentro de la redacción:
+1. **PROHIBIDO USAR MULETILLAS DE ATRIBUCIÓN O LLAMADOS IMPERATIVOS A HACER CLIC:**
+   - NO escribas frases como *"..., según indica [Fuente](url)"*, *"de acuerdo con [Estudio o Enlace](url)"*, *"tal como establece/informa [Portal](url)"*.
+   - TAMPOCO escribas órdenes repetitivas como *"Verifica siempre la información en [Organismo](url)"*, *"Consulta los detalles en [Sitio](url)"*, *"Mantente atento al [Portal](url)"* o *"haz clic [aquí](url)"*.
+2. **SOLO HIPERVÍNCULO ORGÁNICO SOBRE EL CONCEPTO (ANCHOR TEXT SEMÁNTICO):** Redacta la oración de forma afirmativa y periodística, colocando el hipervínculo directamente sobre las palabras exactas (2 a 6 palabras descriptivas) que nombran el dato, la ley o el recurso oficial dentro de la frase.
+   - ❌ *Incorrecto:* "Los feriados trasladables cambian de lunes, según indica el [Ministerio del Interior](https://www.argentina.gob.ar/interior/feriados)."
+   - ❌ *Incorrecto:* "Verifica siempre la información actualizada en [Argentina.gob.ar](https://www.argentina.gob.ar/interior/feriados)."
+   - ✅ *Correcto:* "El [calendario oficial de feriados nacionales](https://www.argentina.gob.ar/interior/feriados) distingue entre fechas inamovibles, trasladables y días con fines turísticos."
+   - ✅ *Correcto:* "El régimen de [traslado de feriados establecido por la Ley 27.399](https://www.argentina.gob.ar/normativa/nacional/ley-27399-281835) mueve al lunes anterior las fechas trasladables que caen en martes o miércoles."
+3. **CALIDAD Y DIVERSIDAD DE ENLACES:** Enlaza entre 4 y 8 fuentes reales de alta autoridad distribuidas a lo largo del artículo, sin repetir una y otra vez la misma URL en todos los párrafos ni inventar URLs ficticias.
+{brand_instruction}
 
 ---
 
@@ -134,37 +518,19 @@ Tu misión es redactar un artículo SEO exhaustivo, profundo, rigurosamente actu
 
 ---
 
-### REGLAS FUNDAMENTALES DE 'HELPFUL CONTENT' DE GOOGLE Y E-E-A-T:
-1. **Contenido enfocado en las personas (People-First):** El artículo debe responder directamente a la intención de búsqueda real del viajero, resolviendo dudas concretas con consejos prácticos y vivenciales, no contenido genérico o de relleno.
-2. **Datos reales actualizados a {current_year}:** Proporciona datos precisos sobre precios aproximados, tipos de cambio, requisitos gubernamentales o de visados vigentes en {current_year}, sitios oficiales de turismo, normativas de equipaje o transporte actuales.
-3. **Adaptación a la audiencia de {country}:** Adapta el vocabulario, las referencias prácticas (moneda local o conversión clara, documentación requerida para ciudadanos de {country}, aeropuertos o conexiones frecuentes) pensando en los viajeros de {country}.
-4. **Estructura jerárquica clara (SEO On-Page):**
-   - Un único título H1 optimizado para SEO al inicio (atractivo, con gancho y palabra clave principal).
-   - Introducción con gancho (problema/solución/promesa).
-   - Cuadro resumen de claves rápidas ("Lo más importante en 60 segundos").
-   - Mínimo 6 secciones principales con encabezados `## H2` y subsecciones `### H3` que aborden el tema en profundidad.
-   - Listas con viñetas, tablas comparativas (por ejemplo de precios, temporadas o requisitos en {current_year}) y bloques destacados tipo `> 💡 Consejo de experto:`.
-   - Sección de Preguntas Frecuentes (FAQ) con mínimo 5 preguntas de alto valor con respuestas completas.
-   - Conclusión reflexiva y llamada a la acción constructiva para la planificación del viaje en {current_year}.
+### ✍️ GUÍA DE FLUJO EDITORIAL (+1500 PALABRAS REALES):
+1. **`# Título H1` único al inicio:** Claro, atractivo, directo a la intención de búsqueda principal y con la palabra clave central.
+2. **Introducción periodística directa (2 a 3 párrafos):** Engancha al lector respondiendo de inmediato qué va a encontrar y el dato más relevante de {target_year}, sin introducciones vacías ni frases cliché.
+3. **Resumen ágil inicial (H2 natural o bloque breve de claves):** 3 a 5 viñetas concisas con los datos esenciales para quien busca una respuesta rápida (optimizado para AI Overviews / GEO), usando un subtítulo natural adaptado al tema.
+4. **Cuerpo central profundo (5 a 7 secciones `##` H2 con subsecciones `###` H3 cuando aporten claridad):**
+   - Desarrolla a fondo cada arista de `"{thematic}"` adaptada a lectores de **{country}**.
+   - Incluye la(s) **tabla(s) Markdown completa(s)** con todos los datos exactos requeridos.
+   - Incorpora listas prácticas, ejemplos concretos, criterios expertos reales (puedes usar 1 o 2 citas destacadas con `> 💡` donde aporten un consejo verdaderamente valioso) y vocabulario natural para la audiencia de {country}.
+5. **Sección final de Preguntas Frecuentes (`## Preguntas frecuentes sobre [tema específico]`):**
+   - Incluye **5 o 6 preguntas reales** que los usuarios formulan en Google y motores de IA sobre `{thematic}`, redactadas como `### ¿Pregunta?` seguidas de respuestas directas, precisas y autosuficientes.
+   - **Termina el artículo exactamente al finalizar la última respuesta de las preguntas frecuentes** (sin sección de fuentes y sin sección de conclusión).
 
----
-
-### ESTRUCTURA REQUERIDA (Para asegurar +1500 palabras de calidad):
-1. **# Título SEO Impactante (H1)**
-2. **Introducción Empática y Contexto del Viajero en {current_year}** (~150 palabras)
-3. **Puntos Clave / Resumen Rápido ({current_year})** (~100 palabras)
-4. **Sección 1: Panorama General y Contexto Específico** (~250 palabras)
-5. **Sección 2: Guía Paso a Paso / Requisitos y Datos Clave Actualizados** (~300 palabras con enlaces oficiales)
-6. **Sección 3: Análisis Detallado según la Subcategoría ({subcategory})** (~350 palabras con datos concretos y recomendaciones verificadas)
-7. **Sección 4: Tabla Comparativa o Desglose Práctico de Costos y Temporadas ({current_year})** (~200 palabras)
-8. **Sección 5: Errores Comunes que Debes Evitar y Consejos de Seguridad/Ahorro** (~200 palabras)
-9. **Sección 6: Preguntas Frecuentes (FAQ Schema-friendly)** (~250 palabras, mínimo 5 preguntas con respuestas completas)
-10. **## 🌐 Fuentes y Enlaces Oficiales Consultados ({current_year})** (Lista con viñetas y enlaces markdown reales)
-11. **Conclusión y Recomendaciones Finales** (~150 palabras)
-
-**IMPORTANTE:**
-- Extiéndete en cada punto con explicaciones ricas, ejemplos reales y datos precisos. NO resumas ni seas breve; la longitud mínima es 1500 palabras.
-- Empieza directamente con el título `# H1`.
+**RECORDATORIO FINAL:** Empieza directamente con `# Título H1`. No envuelvas la respuesta en bloques de código Markdown. Supera las **1500 palabras** con información rigurosa, exhaustiva y 100% útil.
 """.strip()
 
 
@@ -179,8 +545,8 @@ def generate_seo_article(
 ) -> Dict[str, Any]:
     """
     Genera el artículo SEO utilizando los modelos Gemini activos.
-    Ejecuta investigación web en vivo y anclaje al año actual (2026).
-    Maneja cuotas de herramientas de búsqueda de forma transparente para evitar errores 429.
+    Ejecuta investigación web en vivo, inyecta verificación de calendario cuando corresponde,
+    y limpia el Markdown resultante respetando todas las reglas editoriales.
     """
     if not api_key or not api_key.strip():
         raise ValueError("La API Key de Gemini es obligatoria. Por favor ingrésala en la barra lateral.")
@@ -188,9 +554,10 @@ def generate_seo_article(
     clean_key = api_key.strip()
     client = genai.Client(api_key=clean_key)
     current_year = datetime.now().year
+    target_year = extract_target_year(thematic, current_year)
 
-    # 1. Ejecutar investigación web en tiempo real
-    print(f"[SEARCH] Investigando en tiempo real para '{thematic}' ({current_year})...", flush=True)
+    # 1. Ejecutar investigación web en tiempo real orientada al año objetivo real
+    print(f"[SEARCH] Investigando en tiempo real para '{thematic}' (año objetivo: {target_year})...", flush=True)
     live_sources, search_queries = fetch_live_web_sources(
         thematic=thematic,
         subcategory=subcategory,
@@ -199,7 +566,7 @@ def generate_seo_article(
     )
     print(f"[SEARCH] Se encontraron {len(live_sources)} fuentes web en tiempo real.", flush=True)
 
-    # 2. Construir prompt contextualizado con las fuentes y el año actual
+    # 2. Construir prompt contextualizado
     prompt = build_prompt(
         thematic=thematic,
         language=language,
@@ -218,7 +585,6 @@ def generate_seo_article(
         "gemini-3.5-flash",
         "gemini-3.8-flash"
     ]
-    # Eliminar duplicados manteniendo orden
     models_to_try = []
     for m in active_models_queue:
         if m and m not in models_to_try:
@@ -229,14 +595,13 @@ def generate_seo_article(
     used_model = models_to_try[0]
     grounding_sources: List[Dict[str, str]] = []
 
-    # Iterar sobre los modelos probados
     for current_model in models_to_try:
         # Intento 1: Con Google Search Grounding de Gemini
         try:
             print(f"[GEN] Probando '{current_model}' con Google Search Grounding...", flush=True)
             search_cfg = types.GenerateContentConfig(
                 tools=[types.Tool(google_search=types.GoogleSearch())],
-                temperature=0.7,
+                temperature=0.6,
                 max_output_tokens=8192,
             )
             response = client.models.generate_content(
@@ -247,7 +612,6 @@ def generate_seo_article(
             used_model = current_model
             print(f"[GEN] Éxito con búsqueda en '{current_model}'!", flush=True)
 
-            # Extraer fuentes de grounding si estuvieron disponibles
             if response.candidates and len(response.candidates) > 0:
                 candidate = response.candidates[0]
                 grounding_metadata = getattr(candidate, "grounding_metadata", None)
@@ -261,20 +625,18 @@ def generate_seo_article(
                         for chunk in grounding_chunks:
                             web = getattr(chunk, "web", None)
                             if web:
-                                title = getattr(web, "title", "Fuente")
+                                title_src = getattr(web, "title", "Fuente")
                                 uri = getattr(web, "uri", "")
                                 if uri:
-                                    grounding_sources.append({"title": title, "url": uri})
+                                    grounding_sources.append({"title": title_src, "url": uri})
             break
 
         except Exception as e_search:
             print(f"[GEN] Google Search Tool no disponible en '{current_model}' ({e_search}). Generando con fuentes inyectadas...", flush=True)
 
-            # Intento 2: Si la herramienta de búsqueda de Google devuelve 429 o no está habilitada,
-            # generar directamente utilizando las fuentes web reales ya inyectadas en el prompt.
             try:
                 direct_cfg = types.GenerateContentConfig(
-                    temperature=0.7,
+                    temperature=0.6,
                     max_output_tokens=8192,
                 )
                 response = client.models.generate_content(
@@ -295,29 +657,26 @@ def generate_seo_article(
             f"No fue posible generar el artículo. Último error: {last_error}"
         )
 
-    article_text = response.text or ""
+    raw_text = response.text or ""
+    article_text = clean_generated_markdown(raw_text)
 
-    # Extraer enlaces markdown generados en el texto para enriquecer la lista de fuentes
-    markdown_links = re.findall(r'\[([^\]]+)\]\((https?://[^\)]+)\)', article_text)
+    # Extraer enlaces markdown generados en el texto para enriquecer la pestaña de fuentes
+    markdown_links = re.findall(r"\[([^\]]+)\]\((https?://[^\)]+)\)", article_text)
 
-    # Consolidar todas las fuentes únicas (Grounding + Búsqueda en vivo + Enlaces en el texto)
     all_sources: List[Dict[str, str]] = []
     seen_urls = set()
 
-    # Prioridad 1: Fuentes de Grounding oficial si hubo
     for s in grounding_sources:
         u = s.get("url", "")
         if u and u not in seen_urls:
             seen_urls.add(u)
             all_sources.append(s)
 
-    # Prioridad 2: Enlaces explícitos citados en el texto por el modelo
     for anchor, u in markdown_links:
-        if u not in seen_urls and not any(skip in u for skip in ["example.com", "localhost", "url-real.com"]):
+        if u not in seen_urls and not any(skip in u for skip in ["example.com", "localhost", "url-real"]):
             seen_urls.add(u)
             all_sources.append({"title": anchor.strip(), "url": u.strip()})
 
-    # Prioridad 3: Fuentes obtenidas en la investigación previa
     for s in live_sources:
         u = s.get("url", "")
         if u and u not in seen_urls:
@@ -327,7 +686,6 @@ def generate_seo_article(
     words = article_text.split()
     word_count = len(words)
 
-    # Extraer el título H1 del artículo
     title = f"{thematic} - {subcategory}"
     for line in article_text.splitlines():
         clean_line = line.strip()
