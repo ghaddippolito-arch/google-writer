@@ -1,37 +1,31 @@
 @echo off
-chcp 65001 >nul
+cd /d "%~dp0"
 echo ========================================================
-echo   ACI Writer - Subir código a GitHub
+echo   ACI Writer - Subir codigo a GitHub
 echo ========================================================
 echo.
 echo Repositorio destino: https://github.com/ghaddippolito-arch/google-writer
 echo.
-echo GitHub requiere un token de acceso personal para subir código:
-echo 1. Abre en tu navegador: https://github.com/settings/tokens/new?scopes=repo^&description=GoogleWriterDeploy
-echo 2. Baja hasta el final y haz clic en "Generate token".
-echo 3. Copia el token que empieza con "ghp_..."
-echo.
-set /p TOKEN="Pega tu token de GitHub aquí (ghp_...): "
-
-if "%TOKEN%"=="" (
-    echo [ERROR] No ingresaste ningún token.
+set "TOKEN="
+set /p "TOKEN=Pega tu token de GitHub aqui (ghp_...): "
+if not defined TOKEN (
+    echo [ERROR] No ingresaste ningun token.
     pause
-    exit /b
+    exit /b 1
 )
-
 echo.
-echo Subiendo código a GitHub...
-git -c credential.helper= push -u https://ghaddippolito-arch:%TOKEN%@github.com/ghaddippolito-arch/google-writer.git main 2>nul
-if %ERRORLEVEL% neq 0 (
-    "%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" push -u https://ghaddippolito-arch:%TOKEN%@github.com/ghaddippolito-arch/google-writer.git main
+echo Subiendo codigo a GitHub...
+git -c credential.helper= push https://ghaddippolito-arch:%TOKEN%@github.com/ghaddippolito-arch/google-writer.git main
+if errorlevel 1 (
+    "%LOCALAPPDATA%\Programs\MinGit\cmd\git.exe" -c credential.helper= push https://ghaddippolito-arch:%TOKEN%@github.com/ghaddippolito-arch/google-writer.git main
 )
-
 echo.
-if %ERRORLEVEL% equ 0 (
+if not errorlevel 1 (
     echo ========================================================
-    echo   ¡CÓDIGO SUBIDO EXITOSAMENTE A TU GITHUB!
+    echo   CODIGO SUBIDO EXITOSAMENTE A TU GITHUB!
     echo ========================================================
 ) else (
-    echo [ERROR] Ocurrió un error al subir. Verifica que el token sea correcto.
+    echo [ERROR] Ocurrio un error al subir. Verifica que el token sea correcto.
 )
+set "TOKEN="
 pause
